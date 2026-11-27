@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.0.0
-// @description  Compact photos and link previews beside text for selected X accounts.
+// @version      2.1.0
+// @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_getValue
@@ -14,51 +14,519 @@
 // ==/UserScript==
 (() => {
   'use strict';
+
   const KEY = 'x-compact-media-v2';
-  const old = GM_getValue('x-selective-media-v1', {accounts:{}});
-  const settings = GM_getValue(KEY, {accounts:Object.fromEntries(Object.entries(old.accounts || {}).filter(([,v])=>v.photo||v.preview).map(([h,v])=>[h.toLowerCase(),{photo:!!v.photo,preview:!!v.preview,size:96}]))});
-  settings.accounts ||= {};
+  const POST = 'article[data-testid="tweet"], [data-testid="tweet"], article';
+  const QUOTE = '[data-testid="quoteTweet"], [data-testid="quoteTweetContainer"]';
+  const TEXT = '[data-testid="tweetText"]';
+  const AUTHOR = '[data-testid="User-Name"]';
+  const legacy = GM_getValue('x-selective-media-v1', { accounts: {} });
+  const settings = GM_getValue(KEY, {
+    accounts: Object.fromEntries(
+      Object.entries(legacy?.accounts ?? {})
+        .filter(([, value]) => value?.photo || value?.preview)
+        .map(([handle, value]) => [
+          handle.toLowerCase(), { photo: !!value.photo, preview: !!value.preview, size: 96 },
+        ])
+    ),
+  }) ?? {};
+  settings.accounts = Object.assign(Object.create(null), settings.accounts);
   const state = new WeakMap();
-  let menu, pending = false;
+  let menu, menuAnchor, pending = false;
+
   GM_addStyle(`
-    .xcm-hidden {display:none!important}
-    .xcm-grid {display:grid!important;grid-template-columns:minmax(0,1fr) auto!important;gap:4px 10px!important;align-items:start!important}
-    .xcm-grid > * {grid-column:1/-1}
-    .xcm-grid > .xcm-text {grid-column:1;grid-row:auto;min-width:0;overflow-wrap:anywhere;align-self:start}
-    .xcm-grid > .xcm-thumbs {grid-column:2;align-self:start;display:flex;flex-direction:column;gap:5px;max-width:35vw}
-    .xcm-thumbs a {display:block;border-radius:9px;overflow:hidden;border:1px solid #53647166;line-height:0}
-    .xcm-thumbs img {display:block;max-width:100%;width:100%;aspect-ratio:1;object-fit:cover}
-    .xcm-button {font:12px system-ui;color:#1d9bf0;background:transparent;border:1px solid #1d9bf077;border-radius:16px;padding:4px 9px;cursor:pointer}
-    .xcm-control {display:flex;gap:6px;flex-wrap:wrap;margin:5px 0}
-    .xcm-menu {position:fixed;z-index:2147483647;width:min(290px,calc(100vw - 16px));max-height:80vh;overflow:auto;background:#15202b;color:#f0f3f5;border:1px solid #536471;border-radius:12px;padding:14px;box-sizing:border-box;font:14px system-ui;box-shadow:0 6px 25px #0005}
-    .xcm-menu label {display:flex;align-items:center;gap:8px;margin:12px 0}.xcm-menu input {accent-color:#1d9bf0}.xcm-menu button {margin:3px}
-    #xcm-launch {position:fixed;right:18px;bottom:85px;z-index:2147483646;background:#1d9bf0;color:white;border:0;padding:9px 14px}
+    .xcm-hidden { display: none !important; }
+    .xcm-grid {
+      display: grid !important; grid-template-columns: minmax(0, 1fr) auto !important;
+      gap: 4px 10px !important; align-items: start !important;
+    }
+    .xcm-grid > * { grid-column: 1 / -1; }
+    .xcm-grid > .xcm-text { grid-column: 1; min-width: 0; overflow-wrap: anywhere; }
+    .xcm-thumbs { display: flex; flex-wrap: wrap; gap: 5px; margin-block: 6px; }
+    .xcm-grid > .xcm-thumbs { grid-column: 2; flex-direction: column; margin: 0; }
+    .xcm-thumbs a {
+      display: block; width: min(var(--xcm-size), 35vw); border: 1px solid #53647180;
+      border-radius: 8px; overflow: hidden; line-height: 0;
+    }
+    .xcm-thumbs img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+
+    .xcm-trigger {
+      display: inline-flex; align-items: center; justify-content: center; gap: 14px;
+      border: 0; background: transparent; color: inherit; border-radius: 999px;
+      font: inherit; line-height: 1; cursor: pointer; -webkit-appearance: none;
+    }
+    .xcm-trigger:hover, .xcm-trigger[aria-expanded="true"] {
+      background: color-mix(in srgb, currentColor 9%, transparent);
+    }
+    .xcm-trigger:focus-visible { outline: 2px dashed currentColor; outline-offset: 2px; }
+    .xcm-icon {
+      position: relative; display: inline-block; flex: none; width: 1em; height: .8em;
+      box-sizing: border-box; border: .105em solid currentColor; border-radius: .08em;
+    }
+    .xcm-icon::before {
+      content: ""; position: absolute; inset: .13em auto .13em 42%;
+      border-left: .105em solid currentColor;
+    }
+    .xcm-icon::after {
+      content: ""; position: absolute; width: .14em; height: .14em;
+      top: .13em; right: .12em; background: currentColor;
+    }
+    #xcm-launch {
+      min-height: 46px; align-self: flex-start; padding: 10px 12px;
+      font: 400 19px / 1.25 system-ui, sans-serif; white-space: nowrap;
+    }
+    #xcm-launch .xcm-icon { font-size: 23px; }
+    #xcm-launch.xcm-icon-only .xcm-trigger-label { display: none; }
+    @media (max-width: 1264px) {
+      #xcm-launch .xcm-trigger-label { display: none; }
+      #xcm-launch { min-width: 46px; }
+    }
+    .xcm-post-trigger { width: 34px; height: 34px; flex: none; font-size: 16px; }
+    .xcm-post-trigger.xcm-active .xcm-icon::after { background: #82bd9b; }
+
+    .xcm-menu {
+      --paper: #fbf8f0; --paper-2: #efe9da; --ink: #141414; --soft: #5b584f;
+      --sky: #9fd3f5; --butter: #f6d98c; --mint: #b5e3c3;
+      position: fixed; z-index: 2147483647; width: min(320px, calc(100vw - 24px));
+      max-height: calc(100vh - 24px); overflow-y: auto; box-sizing: border-box;
+      background: var(--paper); color: var(--ink); border: 2px solid var(--ink);
+      box-shadow: 5px 5px 0 #141414;
+      font: 13px / 1.45 "Space Mono", ui-monospace, "Cascadia Mono", Menlo, monospace;
+    }
+    .xcm-menu *, .xcm-menu *::before, .xcm-menu *::after { box-sizing: border-box; }
+    .xcm-menu:focus { outline: none; }
+    .xcm-menu :focus-visible { outline: 2px dashed var(--ink); outline-offset: 2px; }
+    .xcm-titlebar {
+      display: flex; align-items: center; gap: 10px; justify-content: space-between;
+      padding: 7px 10px; background: var(--sky); border-bottom: 2px solid var(--ink);
+    }
+    .xcm-titlebar strong { font-weight: 700; overflow-wrap: anywhere; }
+    .xcm-panel { display: grid; gap: 12px; padding: 12px; }
+    .xcm-panel p { margin: 0; color: var(--soft); }
+    .xcm-panel label { display: flex; align-items: center; gap: 8px; }
+    .xcm-panel input { accent-color: #166d66; }
+    .xcm-panel input[type="checkbox"] { width: 16px; height: 16px; margin: 0; }
+    .xcm-panel input[type="range"] { width: 100%; margin: 0; }
+    .xcm-size output { margin-left: auto; white-space: nowrap; }
+    .xcm-account-form, .xcm-actions, .xcm-account-row { display: flex; align-items: center; gap: 8px; }
+    .xcm-account-form input {
+      min-width: 0; flex: 1; height: 32px; border: 1px solid var(--ink);
+      padding: 4px 6px; color: var(--ink); background: white; font: inherit;
+    }
+    .xcm-accounts { display: grid; gap: 7px; }
+    .xcm-account-row { justify-content: space-between; }
+    .xcm-actions { flex-wrap: wrap; }
+    .xcm-panel-button {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-height: 28px; margin: 0 2px 2px 0; padding: 4px 7px;
+      border: 1px solid var(--ink); background: var(--paper-2); color: var(--ink);
+      box-shadow: 2px 2px 0 var(--ink); font: inherit; cursor: pointer;
+    }
+    .xcm-primary { background: var(--mint); }
+    .xcm-panel-button:hover { background: var(--butter); }
+    .xcm-panel-button:active { box-shadow: none; transform: translate(2px, 2px); }
+    .xcm-dismiss { min-height: 24px; min-width: 24px; padding: 0; background: var(--paper); }
   `);
-  const make=(tag,text,cls)=>{const n=document.createElement(tag);if(text)n.textContent=text;if(cls)n.className=cls;return n;};
-  function button(text,fn){const b=make('button',text,'xcm-button');b.type='button';b.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();fn(b)});return b;}
-  function path(a){try{return new URL(a.getAttribute('href'),location.href).pathname}catch{return ''}}
-  function identity(p){const header=p.querySelector('[data-testid="User-Name"]');const links=[...(header||p).querySelectorAll('a[href]'),...p.querySelectorAll('a[href]')];for(const a of links){const m=path(a).match(/^\/([a-z0-9_]{1,15})\/status\/(\d+)\/?$/i);if(m)return {h:m[1].toLowerCase(),id:m[2]};}return null;}
-  function posts(){const set=new Set(document.querySelectorAll('article[data-testid="tweet"], article, [data-testid="tweet"]'));for(const a of document.querySelectorAll('a[href*="/status/"]')){if(!/^\/[^/]+\/status\/\d+\/?$/.test(path(a)))continue;const p=a.closest('article,[data-testid="tweet"]')||a.closest('[data-testid="cellInnerDiv"]');if(p)set.add(p)}return [...set].filter(p=>!p.parentElement?.closest('article,[data-testid="tweet"]')&& ![...set].some(q=>q!==p&&p.contains(q)));}
-  function config(h){return {photo:false,preview:false,size:96,...settings.accounts[h]};}
-  function save(h,c){if(c.photo||c.preview)settings.accounts[h]=c;else delete settings.accounts[h];GM_setValue(KEY,settings);schedule();}
-  function close(){menu?.remove();menu=null;}
-  function popup(anchor){close();menu=make('div','','xcm-menu');menu.addEventListener('click',e=>e.stopPropagation());document.body.append(menu);const r=anchor.getBoundingClientRect();menu.style.left=Math.max(8,Math.min(r.left,innerWidth-menu.offsetWidth-8))+'px';return menu;}
-  function position(anchor){const r=anchor.getBoundingClientRect();menu.style.top=Math.max(8,r.bottom+menu.offsetHeight+8<innerHeight?r.bottom+8:r.top-menu.offsetHeight-8)+'px';}
-  function edit(h,anchor){const m=popup(anchor),c=config(h);m.append(make('strong','Compact media for @'+h));for(const [k,t] of [['photo','Compact photos'],['preview','Compact link thumbnails']]){const l=make('label'),i=make('input');i.type='checkbox';i.checked=c[k];i.onchange=()=>{c[k]=i.checked;save(h,c)};l.append(i,document.createTextNode(t));m.append(l)}const l=make('label','Thumbnail size: '),size=make('input');size.type='range';size.min=64;size.max=140;size.step=4;size.value=c.size;const val=make('span',c.size+'px');size.oninput=()=>{c.size=Number(size.value);val.textContent=c.size+'px';save(h,c)};l.append(size,val);m.append(l,button('Both',()=>{save(h,{...c,photo:true,preview:true});edit(h,anchor)}),button('Normal layout',()=>{save(h,{...c,photo:false,preview:false});edit(h,anchor)}),button('Done',close));position(anchor);}
-  function manager(anchor){const m=popup(anchor);m.append(make('strong','Compact accounts'));
-    for(const h of Object.keys(settings.accounts).sort()){const r=make('div','','xcm-control');r.append(button('@'+h,()=>edit(h,anchor)),button('Remove',()=>{save(h,{photo:false,preview:false});manager(anchor)}));m.append(r)}if(!Object.keys(settings.accounts).length)m.append(make('p','Choose Media layout on any post.'));m.append(button('Close',close));position(anchor);}
-  function src(img){return img.currentSrc||img.getAttribute('src')||'';}
-  function candidates(p,c,id){const result=[];for(const img of p.querySelectorAll('img')){if(img.closest('.xcm-thumbs'))continue;const s=src(img);if(!s||/profile_images|emoji|profile_banners|tweet_video_thumb|ext_tw_video_thumb|amplify_video_thumb/i.test(s))continue;const a=img.closest('a[href]');const ph=img.closest('a[href*="/photo/"]');const card=img.closest('[data-testid="card.wrapper"],a[href*="t.co/"]');if(c.photo&&ph&&path(ph).includes('/status/'+id+'/photo/'))result.push({img,s,href:ph.href,kind:'photo',root:ph});else if(c.preview&&(card||/card_img/i.test(s)||img.alt==='Card image')&&!img.closest('[data-testid="videoPlayer"], [data-testid="videoComponent"]')){const link=card?.matches('a[href]')?card:card?.querySelector('a[href]')||a;if(link)result.push({img,s,href:link.href,kind:'preview',root:img});}}return result;}
-  function collapse(item,p,items){let n=item.root;const allowed=items.map(x=>x.img);for(let i=0;i<8;i++){const q=n.parentElement;if(!q||q===p||q.matches('[role="group"], [data-testid="tweetText"], [data-testid="User-Name"]')||q.querySelector('[data-testid="User-Name"], [data-testid="tweetText"], [role="group"], video')||q.textContent.trim())break;if(q.querySelectorAll('img').length&&[...q.querySelectorAll('img')].some(x=>!allowed.includes(x)))break;if(item.kind==='preview'&&q.matches('a,[role="link"],[data-testid="card.wrapper"]'))break;if(q.querySelector('button,[role="button"]')&&item.kind==='preview')break;n=q;}return n;}
-  function restore(st){if(!st)return;st.thumb?.remove();for(const n of st.hidden||[])n.classList.remove('xcm-hidden');st.parent?.classList.remove('xcm-grid');st.text?.classList.remove('xcm-text');}
-  function process(p){const info=identity(p);if(!info)return;const {h,id}=info,c=config(h);const text=p.querySelector('[data-testid="tweetText"]');const items=candidates(p,c,id);let st=state.get(p);const sig=JSON.stringify([h,id,c,items.map(x=>[x.kind,x.s,x.href])]);if(st?.sig===sig&&st.control?.isConnected&&(!st.thumb||st.thumb.isConnected))return;restore(st);let control=st?.control;if(!control?.isConnected){control=make('div','','xcm-control');control.addEventListener('click',e=>e.stopPropagation());const footer=p.querySelector('[role="group"]');if(footer)footer.insertAdjacentElement('beforebegin',control);else p.append(control)}control.replaceChildren(button(c.photo||c.preview?'Media layout • compact':'Media layout',b=>edit(h,b)));st={sig,control,hidden:[]};state.set(p,st);
-    // Leave original media alone if we cannot identify a safe text layout.
-    if(!text?.parentElement||!items.length)return;
-    const parent=text.parentElement;if(parent===p||parent.querySelector('[data-testid="User-Name"], [role="group"]'))return;
-    const thumbs=make('div','','xcm-thumbs');thumbs.style.width=Math.max(64,Math.min(140,Number(c.size)||96))+'px';thumbs.addEventListener('click',e=>e.stopPropagation());for(const item of items){const a=make('a');a.href=item.href;a.title=item.kind==='photo'?'Open full photo':'Open linked article';a.target='_blank';a.rel='noopener noreferrer';const img=make('img');img.src=item.s;img.alt=item.img.alt||'Media thumbnail';a.append(img);thumbs.append(a)}
-    text.insertAdjacentElement('afterend',thumbs);parent.classList.add('xcm-grid');text.classList.add('xcm-text');st.parent=parent;st.text=text;st.thumb=thumbs;for(const item of items){const target=collapse(item,p,items);if(target.contains(thumbs)||target.contains(text)||target.contains(control))continue;target.classList.add('xcm-hidden');st.hidden.push(target)}
+
+  function make(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text) node.textContent = text;
+    if (className) node.className = className;
+    return node;
   }
-  function scan(){pending=false;for(const p of posts())try{process(p)}catch(e){console.warn('[X compact media]',e)}}
-  function schedule(){if(!pending){pending=true;requestAnimationFrame(scan)}}
-  const launch=button('Media layouts',manager);launch.id='xcm-launch';document.body.append(launch);document.addEventListener('click',e=>{if(!e.target.closest('.xcm-menu,.xcm-button'))close()});document.addEventListener('keydown',e=>{if(e.key==='Escape')close()});new MutationObserver(rs=>{if(rs.some(r=>!r.target.closest?.('.xcm-menu,.xcm-control,.xcm-thumbs')))schedule()}).observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['src','href','data-testid']});setInterval(schedule,1800);schedule();
+
+  function button(text, onClick, className = 'xcm-panel-button') {
+    const node = make('button', text, className);
+    node.type = 'button';
+    node.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      onClick(node);
+    });
+    return node;
+  }
+
+  function trigger(label, onClick, className) {
+    const control = button('', onClick, 'xcm-trigger ' + className);
+    const icon = make('span', '', 'xcm-icon');
+    icon.setAttribute('aria-hidden', 'true');
+    control.append(icon);
+    control.title = label;
+    control.setAttribute('aria-label', label);
+    control.setAttribute('aria-haspopup', 'dialog');
+    control.setAttribute('aria-controls', 'xcm-menu');
+    control.setAttribute('aria-expanded', 'false');
+    return control;
+  }
+
+  function path(anchor) {
+    try {
+      return new URL(anchor.getAttribute('href'), location.href).pathname;
+    } catch {
+      return '';
+    }
+  }
+
+  function belongsTo(node, post) {
+    const nearestPost = node.closest(POST);
+    return (!nearestPost || nearestPost === post) && !node.closest(QUOTE);
+  }
+
+  function identity(post) {
+    const header = [...post.querySelectorAll(AUTHOR)].find(node => belongsTo(node, post));
+    const links = [...(header ?? post).querySelectorAll('a[href]'), ...post.querySelectorAll('a[href]')];
+    for (const anchor of links) {
+      if (!belongsTo(anchor, post)) continue;
+      const match = path(anchor).match(/^\/([a-z0-9_]{1,15})\/status\/(\d+)\/?$/i);
+      if (match) return { handle: match[1].toLowerCase(), id: match[2] };
+    }
+    return null;
+  }
+
+  function posts() {
+    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.parentElement?.closest(POST)));
+    for (const cell of document.querySelectorAll('[data-testid="cellInnerDiv"]')) {
+      if (!cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
+    }
+    return visiblePosts;
+  }
+
+  function config(handle) {
+    return { photo: false, preview: false, size: 96, ...settings.accounts[handle] };
+  }
+
+  function save(handle, value) {
+    if (value.photo || value.preview) settings.accounts[handle] = value;
+    else delete settings.accounts[handle];
+    GM_setValue(KEY, settings);
+    schedule();
+  }
+
+  function close(restoreFocus = false) {
+    if (!menu) return;
+    menu.remove();
+    menuAnchor.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && menuAnchor.isConnected) menuAnchor.focus();
+    menu = menuAnchor = null;
+  }
+
+  function popup(anchor, title) {
+    close();
+    menuAnchor = anchor;
+    anchor.setAttribute('aria-expanded', 'true');
+    menu = make('div', '', 'xcm-menu');
+    menu.id = 'xcm-menu';
+    menu.setAttribute('role', 'dialog');
+    menu.setAttribute('aria-labelledby', 'xcm-title');
+    menu.tabIndex = -1;
+    menu.addEventListener('click', event => event.stopPropagation());
+    const bar = make('div', '', 'xcm-titlebar');
+    const heading = make('strong', title);
+    heading.id = 'xcm-title';
+    const dismiss = button('×', () => close(true), 'xcm-panel-button xcm-dismiss');
+    dismiss.setAttribute('aria-label', 'Close media layouts');
+    bar.append(heading, dismiss);
+    const panel = make('div', '', 'xcm-panel');
+    menu.append(bar, panel);
+    document.body.append(menu);
+    return panel;
+  }
+
+  function position() {
+    if (!menu) return;
+    if (!menuAnchor.isConnected) {
+      close();
+      return;
+    }
+    const rect = menuAnchor.getBoundingClientRect();
+    const gutter = 10, gap = 8;
+    const side = rect.right + gap + menu.offsetWidth + gutter <= innerWidth;
+    const left = side ? rect.right + gap : rect.left;
+    const top = side || rect.bottom + gap + menu.offsetHeight > innerHeight - gutter
+      ? (side ? rect.top : rect.top - gap - menu.offsetHeight)
+      : rect.bottom + gap;
+    menu.style.left = Math.max(gutter, Math.min(left, innerWidth - menu.offsetWidth - gutter)) + 'px';
+    menu.style.top = Math.max(gutter, Math.min(top, innerHeight - menu.offsetHeight - gutter)) + 'px';
+  }
+
+  function show() {
+    position();
+    menu?.focus({ preventScroll: true });
+  }
+
+  function edit(handle, anchor) {
+    const panel = popup(anchor, '@' + handle);
+    const current = config(handle);
+    for (const [key, label] of [['photo', 'Compact photos'], ['preview', 'Compact link previews']]) {
+      const row = make('label');
+      const input = make('input');
+      input.type = 'checkbox';
+      input.checked = current[key];
+      input.onchange = () => {
+        current[key] = input.checked;
+        save(handle, current);
+      };
+      row.append(input, document.createTextNode(label));
+      panel.append(row);
+    }
+    const sliderLabel = make('label', 'Thumbnail size', 'xcm-size');
+    sliderLabel.htmlFor = 'xcm-size-input';
+    const value = make('output', current.size + ' px');
+    value.htmlFor = 'xcm-size-input';
+    sliderLabel.append(value);
+    const size = make('input');
+    size.id = 'xcm-size-input';
+    size.type = 'range';
+    size.min = 64;
+    size.max = 140;
+    size.step = 4;
+    size.value = current.size;
+    size.oninput = () => {
+      current.size = Number(size.value);
+      value.textContent = current.size + ' px';
+      save(handle, current);
+    };
+    const actions = make('div', '', 'xcm-actions');
+    actions.append(
+      button('Both', () => {
+        save(handle, { ...current, photo: true, preview: true });
+        edit(handle, anchor);
+      }, 'xcm-panel-button xcm-primary'),
+      button('Normal layout', () => {
+        save(handle, { ...current, photo: false, preview: false });
+        edit(handle, anchor);
+      })
+    );
+    if (anchor === launch) actions.append(button('Accounts', () => manager(anchor)));
+    panel.append(sliderLabel, size, actions);
+    show();
+  }
+
+  function manager(anchor) {
+    const panel = popup(anchor, 'Media layouts');
+    const form = make('form', '', 'xcm-account-form');
+    const input = make('input');
+    input.required = true;
+    input.pattern = '@?[A-Za-z0-9_]{1,15}';
+    input.placeholder = '@username';
+    input.setAttribute('aria-label', 'X username');
+    const add = make('button', 'Set up', 'xcm-panel-button xcm-primary');
+    add.type = 'submit';
+    form.append(input, add);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      edit(input.value.replace(/^@/, '').toLowerCase(), anchor);
+    });
+    panel.append(form);
+    const handles = Object.keys(settings.accounts).sort();
+    if (!handles.length) {
+      panel.append(make('p', 'Add an account here or use the media icon on a post.'));
+    } else {
+      const rows = make('div', '', 'xcm-accounts');
+      for (const handle of handles) {
+        const row = make('div', '', 'xcm-account-row');
+        const remove = button('Remove', () => {
+          save(handle, { photo: false, preview: false });
+          manager(anchor);
+        });
+        remove.setAttribute('aria-label', 'Remove @' + handle);
+        row.append(button('@' + handle, () => edit(handle, anchor)), remove);
+        rows.append(row);
+      }
+      panel.append(rows);
+    }
+    show();
+  }
+
+  const launch = trigger('Media layouts', anchor => {
+    if (menuAnchor === anchor) close(true);
+    else manager(anchor);
+  }, 'xcm-nav-trigger');
+  launch.id = 'xcm-launch';
+  launch.append(make('span', 'Media layouts', 'xcm-trigger-label'));
+
+  function mountLauncher() {
+    const exact = document.querySelector('[data-testid="AppTabBar_Grok_Link"]');
+    const navigation = document.querySelector('header nav, nav[aria-label="Primary"]');
+    const bar = navigation ?? document.querySelector('header[role="banner"], header');
+    const grok = exact ?? [...(bar?.querySelectorAll('a[href]') ?? [])]
+      .find(anchor => /^\/i\/grok(?:\/|$)/.test(path(anchor)));
+    if (!grok) {
+      // A recognized navigation item still provides access on layouts without Grok.
+      const home = bar?.querySelector('[data-testid="AppTabBar_Home_Link"], a[href="/home"]');
+      if (home && launch.previousElementSibling !== home) home.after(launch);
+      else if (!home && launch.isConnected) launch.remove();
+      return;
+    }
+    launch.classList.toggle('xcm-icon-only', !grok.textContent.trim());
+    if (launch.previousElementSibling !== grok) grok.after(launch);
+  }
+
+  function candidates(post, options, id) {
+    if (!options.photo && !options.preview) return [];
+    const items = [];
+    for (const img of post.querySelectorAll('img')) {
+      if (!belongsTo(img, post) || img.closest('.xcm-thumbs, [data-testid="videoPlayer"], [data-testid="videoComponent"]')) continue;
+      const source = img.currentSrc || img.getAttribute('src');
+      if (!source || /profile_images|emoji|profile_banners|tweet_video_thumb|ext_tw_video_thumb|amplify_video_thumb/i.test(source)) continue;
+      const photoLink = img.closest('a[href*="/photo/"]');
+      const photoContainer = img.closest('[data-testid="tweetPhoto"]');
+      const ownPhoto = photoLink && path(photoLink).includes('/status/' + id + '/photo/');
+      const card = img.closest('[data-testid="card.wrapper"], a[href*="t.co/"]');
+      if (options.photo && (ownPhoto || (!photoLink && photoContainer && !card))) {
+        items.push({ img, source, href: ownPhoto ? photoLink.href : source, kind: 'photo', root: ownPhoto ? photoLink : photoContainer });
+      } else if (options.preview && (card || /card_img/i.test(source) || img.alt === 'Card image')) {
+        const link = card?.matches('a[href]') ? card : card?.querySelector('a[href]') ?? img.closest('a[href]');
+        if (link) items.push({ img, source, href: link.href, kind: 'preview', root: img });
+      }
+    }
+    return items;
+  }
+
+  function collapse(item, post, images) {
+    let node = item.root;
+    const protectedContent = AUTHOR + ', ' + TEXT + ', ' + QUOTE + ', [role="group"], video';
+    for (let depth = 0; depth < 8; depth++) {
+      const parent = node.parentElement;
+      if (!parent || parent === post || parent.matches(protectedContent) || parent.querySelector(protectedContent) || parent.textContent.trim()) break;
+      if ([...parent.querySelectorAll('img')].some(img => !images.has(img))) break;
+      if (item.kind === 'preview' && (parent.matches('a, [role="link"], [data-testid="card.wrapper"]') || parent.querySelector('button, [role="button"]'))) break;
+      node = parent;
+    }
+    return node;
+  }
+
+  function restore(previous) {
+    previous?.thumbs?.remove();
+    for (const node of previous?.hidden ?? []) node.classList.remove('xcm-hidden');
+    previous?.grid?.classList.remove('xcm-grid');
+    previous?.text?.classList.remove('xcm-text');
+  }
+
+  function placePostControl(post, control) {
+    const grok = [...post.querySelectorAll('[data-testid="grok"], [data-testid="grokImg"], [data-testid="grokButton"], [aria-label^="Grok" i]')]
+      .map(node => node.closest('button, [role="button"], a[href]'))
+      .find(node => node && belongsTo(node, post));
+    const actions = [...post.querySelectorAll('[role="group"]')].find(node => belongsTo(node, post));
+    const sibling = grok?.parentElement !== actions && grok?.parentElement?.parentElement === actions
+      ? grok.parentElement
+      : grok;
+    if (sibling) {
+      if (control.previousElementSibling !== sibling) sibling.after(control);
+    } else if (actions) {
+      if (control.parentElement !== actions) actions.append(control);
+    } else if (control.parentElement !== post) {
+      post.append(control);
+    }
+  }
+
+  function process(post) {
+    const info = identity(post);
+    const previous = state.get(post);
+    if (!info) {
+      if (previous) {
+        restore(previous);
+        previous.control.remove();
+        state.delete(post);
+      }
+      return;
+    }
+    const { handle, id } = info;
+    const options = config(handle);
+    const text = [...post.querySelectorAll(TEXT)].find(node => belongsTo(node, post));
+    const items = candidates(post, options, id);
+    const signature = JSON.stringify([handle, id, options, items.map(item => [item.kind, item.source, item.href])]);
+    const control = previous?.handle === handle ? previous.control : trigger(
+      'Media layout for @' + handle,
+      anchor => {
+        if (menuAnchor === anchor) close(true);
+        else edit(handle, anchor);
+      },
+      'xcm-post-trigger'
+    );
+    if (previous && previous.control !== control) previous.control.remove();
+    placePostControl(post, control);
+    control.classList.toggle('xcm-active', options.photo || options.preview);
+    if (previous?.signature === signature && previous.text === text
+      && items.every((item, index) => item.img === previous.images[index])
+      && (!previous.thumbs || post.contains(previous.thumbs))) return;
+
+    restore(previous);
+    const next = { handle, signature, control, text, images: items.map(item => item.img), hidden: [] };
+    state.set(post, next);
+    if (!items.length) return;
+
+    const images = new Set(next.images);
+    const targets = [...new Set(items.map(item => collapse(item, post, images)))].filter(node =>
+      !node.contains(text) && !node.contains(control)
+    );
+    if (!targets.length) return;
+    const thumbs = make('div', '', 'xcm-thumbs');
+    thumbs.style.setProperty('--xcm-size', Math.max(64, Math.min(140, Number(options.size) || 96)) + 'px');
+    thumbs.addEventListener('click', event => event.stopPropagation());
+    for (const item of items) {
+      if (!targets.some(target => target.contains(item.img))) continue;
+      const link = make('a');
+      link.href = item.href;
+      link.title = item.kind === 'photo' ? 'Open full photo' : 'Open linked article';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      const image = make('img');
+      image.src = item.source;
+      image.alt = item.img.alt || (item.kind === 'photo' ? 'Photo' : 'Link preview');
+      link.append(image);
+      thumbs.append(link);
+    }
+
+    if (text) {
+      text.after(thumbs);
+      const grid = text.parentElement;
+      if (grid !== post && !grid.querySelector(AUTHOR + ', [role="group"]')) {
+        grid.classList.add('xcm-grid');
+        text.classList.add('xcm-text');
+        next.grid = grid;
+      }
+    } else {
+      targets[0].before(thumbs);
+    }
+    next.thumbs = thumbs;
+    next.hidden = targets;
+    for (const node of targets) node.classList.add('xcm-hidden');
+  }
+
+  function scan() {
+    pending = false;
+    mountLauncher();
+    for (const post of posts()) {
+      try {
+        process(post);
+      } catch (error) {
+        console.warn('[X compact media]', error);
+      }
+    }
+    if (menu && !menuAnchor.isConnected) close();
+  }
+
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(scan);
+  }
+
+  document.addEventListener('click', event => {
+    if (!event.target.closest?.('.xcm-menu, .xcm-trigger')) close();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') close(true);
+  });
+  window.addEventListener('resize', position);
+  window.addEventListener('scroll', position, { passive: true });
+  new MutationObserver(records => {
+    if (records.some(record => !record.target.closest?.('.xcm-menu, .xcm-trigger, .xcm-thumbs'))) schedule();
+  }).observe(document.body, {
+    subtree: true, childList: true, attributes: true,
+    attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label'],
+  });
+  setInterval(schedule, 1800);
+  schedule();
 })();
