@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.3.3
+// @version      2.3.4
 // @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -412,13 +412,32 @@
   ownLaunch.append(make('span', 'Media layouts', 'xcm-trigger-label'));
   let launch = ownLaunch, launchRoot = ownLaunch, mirrored = null;
 
+  function navTarget(node) {
+    let url;
+    try {
+      url = new URL(node.getAttribute('href') ?? '', document.baseURI);
+    } catch {}
+    const label = node.getAttribute('aria-label') || node.getAttribute('title') || '';
+    if (/^\/(?:i\/)?grok(?:\/|$)/i.test(url?.pathname ?? '') || /(?:^|\.)grok\.com$/i.test(url?.hostname ?? '') || /^grok\b/i.test(label)) return 'grok';
+    if (/^\/(?:i\/chat|messages)(?:\/|$)/i.test(url?.pathname ?? '') || /^(?:chat|messages)\b/i.test(label)) return 'chat';
+    return null;
+  }
+
   function findGrokLink() {
     const exact = document.querySelector('[data-testid="AppTabBar_Grok_Link"]');
     if (exact) return exact;
-    const navigation = document.querySelector('header nav, nav[aria-label="Primary"]');
-    const scope = navigation ?? document;
-    return [...scope.querySelectorAll('a[href]')].find(anchor => /^\/i\/grok(?:\/|$)/.test(path(anchor))
-      && !anchor.closest('article, main, [role="dialog"], .xcm-menu'));
+    // X's newer sidebar has no test ids; match Grok (or chat, as a fallback) by link or label,
+    // ignore anything inside posts, and prefer the leftmost visible match: the sidebar rail.
+    const found = { grok: [], chat: [] };
+    for (const node of document.querySelectorAll('a[href], [role="link"][aria-label], button[aria-label]')) {
+      if (node.closest('article, [role="dialog"], .xcm-menu, .xcm-mirror, #xcm-launch')) continue;
+      const kind = navTarget(node);
+      if (!kind) continue;
+      const box = node.getBoundingClientRect();
+      found[kind].push([box.width && box.height ? box.left : Infinity, node]);
+    }
+    const list = found.grok.length ? found.grok : found.chat;
+    return list.sort((a, b) => a[0] - b[0])[0]?.[1];
   }
 
   function outerWrapper(node) {
