@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.3.0
+// @version      2.3.2
 // @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -96,7 +96,7 @@
     }
     .xcm-post-trigger {
       width: 32px; height: 32px; padding: 0; flex: none; align-self: center;
-      font-size: 17px; color: #71767b;
+      font-size: 15px; color: #71767b;
     }
     .xcm-post-trigger.xcm-push { margin-left: auto; }
     .xcm-post-trigger.xcm-active .xcm-icon::after { background: #5eab84; }
@@ -489,13 +489,13 @@
   function mountLauncher() {
     const grok = findGrokLink();
     if (grok && !grok.matches('[data-testid]')) {
-      if (mirrored?.grok !== grok || !mirrored.root.isConnected || mirrored.top.nextElementSibling !== mirrored.root) {
+      if (mirrored?.grok !== grok || !mirrored.root.isConnected || mirrored.top.previousElementSibling !== mirrored.root) {
         if (menuAnchor === launch) close();
         mirrored?.root.remove();
         ownLaunch.remove();
         const copy = mirrorTile(grok);
         mirrored = { grok, ...copy };
-        copy.top.after(copy.root);
+        copy.top.before(copy.root);
         launch = copy.tile;
         launchRoot = copy.root;
       }
@@ -509,7 +509,7 @@
     ownLaunch.classList.remove('xcm-float');
     if (grok) {
       ownLaunch.classList.toggle('xcm-icon-only', !grok.textContent.trim());
-      if (ownLaunch.previousElementSibling !== grok) grok.after(ownLaunch);
+      if (ownLaunch.nextElementSibling !== grok) grok.before(ownLaunch);
       return;
     }
     // A recognized navigation item still provides access on layouts without Grok.
@@ -625,17 +625,32 @@
     previous?.text?.classList.remove('xcm-text');
   }
 
+  function shiftToCenter(element, measured, target) {
+    // Shifts accumulate in a data attribute so repeated scans settle instead of drifting.
+    const want = target?.getBoundingClientRect(), have = measured?.getBoundingClientRect();
+    if (!want?.height || !have?.height) return;
+    const current = Number(element.dataset.xcmShift) || 0;
+    const shift = Math.round((current + (want.top + want.height / 2) - (have.top + have.height / 2)) * 4) / 4;
+    if (Math.abs(shift - current) < .25) return;
+    element.dataset.xcmShift = shift;
+    element.style.translate = shift ? '0 ' + shift + 'px' : '';
+  }
+
   function placePostControl(post, control) {
     const reference = insertPostControl(post, control);
-    // X offsets its header buttons with negative margins, so line the icon up by measuring.
-    const target = reference?.getBoundingClientRect(), own = control.getBoundingClientRect();
-    if (!target?.height || !own.height) return;
-    const current = Number(control.dataset.xcmShift) || 0;
-    const shift = Math.round(current + (target.top + target.height / 2) - (own.top + own.height / 2));
-    if (shift !== current) {
-      control.dataset.xcmShift = shift;
-      control.style.translate = shift ? '0 ' + shift + 'px' : '';
-    }
+    if (!reference) return;
+    const referenceIcon = reference.querySelector('svg') ?? reference;
+    // Line the media icon up with the drawn ⋯ / Grok icon beside it.
+    shiftToCenter(control, control.querySelector('.xcm-icon'), referenceIcon);
+    // X's newer header hangs its action buttons below the name line; lift the whole group onto it.
+    const stamp = [...post.querySelectorAll('a[href*="/status/"]')]
+      .find(anchor => belongsTo(anchor, post) && /\/status\/\d+\/?$/.test(path(anchor)) && anchor.textContent.trim());
+    if (!stamp) return;
+    let group = control.parentElement;
+    while (group && group !== post && !group.contains(reference)) group = group.parentElement;
+    if (!group || group === post || group.contains(stamp)) return;
+    while (group.parentElement !== post && !group.parentElement.contains(stamp)) group = group.parentElement;
+    shiftToCenter(group, referenceIcon, stamp.getClientRects()[0] ? { getBoundingClientRect: () => stamp.getClientRects()[0] } : stamp);
   }
 
   function insertPostControl(post, control) {
