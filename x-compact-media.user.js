@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.3.2
+// @version      2.3.3
 // @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -96,6 +96,8 @@
     }
     .xcm-post-trigger {
       width: 32px; height: 32px; padding: 0; flex: none; align-self: center;
+      /* Like X's own header buttons, take no layout height so the name row keeps its size. */
+      margin-block: -16px;
       font-size: 15px; color: #71767b;
     }
     .xcm-post-trigger.xcm-push { margin-left: auto; }
@@ -642,15 +644,6 @@
     const referenceIcon = reference.querySelector('svg') ?? reference;
     // Line the media icon up with the drawn ⋯ / Grok icon beside it.
     shiftToCenter(control, control.querySelector('.xcm-icon'), referenceIcon);
-    // X's newer header hangs its action buttons below the name line; lift the whole group onto it.
-    const stamp = [...post.querySelectorAll('a[href*="/status/"]')]
-      .find(anchor => belongsTo(anchor, post) && /\/status\/\d+\/?$/.test(path(anchor)) && anchor.textContent.trim());
-    if (!stamp) return;
-    let group = control.parentElement;
-    while (group && group !== post && !group.contains(reference)) group = group.parentElement;
-    if (!group || group === post || group.contains(stamp)) return;
-    while (group.parentElement !== post && !group.parentElement.contains(stamp)) group = group.parentElement;
-    shiftToCenter(group, referenceIcon, stamp.getClientRects()[0] ? { getBoundingClientRect: () => stamp.getClientRects()[0] } : stamp);
   }
 
   function insertPostControl(post, control) {
