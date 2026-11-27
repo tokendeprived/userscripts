@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.1.3
+// @version      2.2.0
 // @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -18,7 +18,8 @@
   const KEY = 'x-compact-media-v2';
   const POST = 'article[data-testid="tweet"], [data-testid="tweet"], article';
   const QUOTE = '[data-testid="quoteTweet"], [data-testid="quoteTweetContainer"]';
-  const TEXT = '[data-testid="tweetText"]';
+  // X's newer web frontend drops data-testid, so each selector has a structural fallback.
+  const TEXT = '[data-testid="tweetText"], div[lang][dir="auto"]';
   const AUTHOR = '[data-testid="User-Name"]';
   const CARD = '[data-testid="card.wrapper"]';
   const CARD_MEDIA = '[data-testid^="card.layout"][data-testid$=".media"]';
@@ -90,6 +91,7 @@
       width: 32px; height: 32px; padding: 0; flex: none; align-self: center;
       font-size: 17px; color: #71767b;
     }
+    .xcm-post-trigger.xcm-push { margin-left: auto; }
     .xcm-post-trigger.xcm-active .xcm-icon::after { background: #5eab84; }
 
     .xcm-menu {
@@ -370,12 +372,27 @@
     if (launch.previousElementSibling !== grok) grok.after(launch);
   }
 
+  function photoFor(img, post) {
+    const link = img.closest('a[href*="/photo/"]');
+    if (link) return { link, root: link };
+    // The newer frontend puts the photo link beside the image instead of around it.
+    for (let node = img.parentElement, depth = 0; node && node !== post && depth < 5; node = node.parentElement, depth++) {
+      const links = node.querySelectorAll('a[href*="/photo/"]');
+      if (links.length > 1 || node.querySelectorAll('img').length > 1) break;
+      if (links.length === 1) return { link: links[0], root: node };
+    }
+    return {};
+  }
+
   function previewCard(img, source, post) {
     const media = img.closest(CARD_MEDIA);
     const enclosingLink = img.closest('a[href], [role="link"]');
     const shortLink = enclosingLink?.matches('a[href*="t.co/"]') && !enclosingLink.closest(TEXT);
     const looksLikePreview = media || shortLink || /card_img/i.test(source) || img.alt === 'Card image';
-    const root = img.closest(CARD) ?? (looksLikePreview ? enclosingLink : null);
+    let root = img.closest(CARD) ?? (looksLikePreview ? enclosingLink : null);
+    // The newer frontend splits a card into sibling links (image + headline, then "From site").
+    const group = root?.matches('a[href]') ? root.parentElement : null;
+    if (group && group !== post && [...group.children].every(child => child.matches('a[href]') && child.getAttribute('href') === root.getAttribute('href'))) root = group;
     if (!root || root === post || !post.contains(root)) return null;
     if (root.querySelector(VIDEO + ', button, [role="button"], ' + TEXT + ', ' + QUOTE)) return null;
     const link = root.matches('a[href], [role="link"]') ? root
@@ -412,12 +429,12 @@
       if (!belongsTo(img, post) || img.closest('.xcm-thumbs, ' + VIDEO)) continue;
       const source = img.currentSrc || img.getAttribute('src');
       if (!source || /profile_images|emoji|profile_banners|tweet_video_thumb|ext_tw_video_thumb|amplify_video_thumb/i.test(source)) continue;
-      const photoLink = img.closest('a[href*="/photo/"]');
+      const { link: photoLink, root: photoRoot } = photoFor(img, post);
       const photoContainer = img.closest('[data-testid="tweetPhoto"]');
       const ownPhoto = photoLink && path(photoLink).includes('/status/' + id + '/photo/');
       const card = img.closest(CARD + ', ' + CARD_MEDIA + ', a[href*="t.co/"]');
       if (options.photo && (ownPhoto || (!photoLink && photoContainer && !card))) {
-        items.push({ img, source, href: ownPhoto ? photoLink.href : source, kind: 'photo', root: ownPhoto ? photoLink : photoContainer });
+        items.push({ img, source, href: ownPhoto ? photoLink.href : source, kind: 'photo', root: ownPhoto ? photoRoot : photoContainer });
       } else if (options.preview) {
         const preview = previewCard(img, source, post);
         if (preview && !cards.has(preview.root)) {
@@ -453,7 +470,8 @@
     const grok = [...post.querySelectorAll('[data-testid*="grok" i], [aria-label*="grok" i], [title*="grok" i]')]
       .map(node => node.closest('button, [role="button"], a[href]'))
       .find(node => node && belongsTo(node, post));
-    const overflow = [...post.querySelectorAll('[data-testid="caret"]')].find(node => belongsTo(node, post));
+    const overflow = [...post.querySelectorAll('[data-testid="caret"], button[aria-label="More"][aria-haspopup="menu"]')]
+      .find(node => belongsTo(node, post));
     if (grok && overflow) {
       // The two header controls can be wrapped independently by X.
       let branch = grok;
@@ -463,6 +481,7 @@
         return;
       }
     }
+    control.classList.toggle('xcm-push', !!overflow && !grok);
     if (overflow) {
       const wrapper = overflow.parentElement;
       const anchor = wrapper !== post && wrapper.children.length === 1 ? wrapper : overflow;
