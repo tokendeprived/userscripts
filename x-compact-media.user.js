@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.1.2
+// @version      2.1.3
 // @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -52,7 +52,6 @@
       padding: 0; border: 1px solid #53647180; border-radius: 8px; overflow: hidden;
       background: transparent; line-height: 0; cursor: pointer;
     }
-    .xcm-thumb.xcm-preview { width: min(var(--xcm-preview-size), 30vw); }
     .xcm-thumb img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
     .xcm-thumb:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 
@@ -545,7 +544,6 @@
     const targets = new Set();
     const thumbs = make('div', '', 'xcm-thumbs');
     thumbs.style.setProperty('--xcm-size', size + 'px');
-    thumbs.style.setProperty('--xcm-preview-size', Math.round(Math.min(96, Math.max(48, size * .75))) + 'px');
     thumbs.addEventListener('click', event => event.stopPropagation());
     for (const item of items) {
       const target = item.kind === 'photo' ? collapse(item, post, photos) : item.root;
