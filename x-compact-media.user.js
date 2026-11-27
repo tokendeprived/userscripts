@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.1.0
+// @version      2.1.1
 // @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -20,6 +20,9 @@
   const QUOTE = '[data-testid="quoteTweet"], [data-testid="quoteTweetContainer"]';
   const TEXT = '[data-testid="tweetText"]';
   const AUTHOR = '[data-testid="User-Name"]';
+  const CARD = '[data-testid="card.wrapper"]';
+  const CARD_MEDIA = '[data-testid^="card.layout"][data-testid$=".media"]';
+  const VIDEO = '[data-testid="videoPlayer"], [data-testid="videoComponent"], video';
   const legacy = GM_getValue('x-selective-media-v1', { accounts: {} });
   const settings = GM_getValue(KEY, {
     accounts: Object.fromEntries(
@@ -49,6 +52,26 @@
       border-radius: 8px; overflow: hidden; line-height: 0;
     }
     .xcm-thumbs img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+    .xcm-card {
+      display: flex; align-items: center; gap: 10px; width: 100%; box-sizing: border-box;
+      padding: 6px 10px 6px 6px; margin-block: 8px; border-radius: 10px; cursor: pointer;
+      border: 1px solid color-mix(in srgb, currentColor 17%, transparent);
+      background: color-mix(in srgb, currentColor 3%, transparent);
+      color: inherit; text-decoration: none; text-align: left; font: inherit;
+    }
+    .xcm-card:hover, .xcm-card:focus-visible {
+      background: color-mix(in srgb, currentColor 7%, transparent);
+    }
+    .xcm-card img {
+      display: block; width: var(--xcm-card-size); height: var(--xcm-card-size);
+      flex: none; border-radius: 5px; object-fit: cover;
+    }
+    .xcm-card-copy { display: grid; gap: 3px; min-width: 0; }
+    .xcm-card-title {
+      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+      overflow: hidden; overflow-wrap: anywhere; font-size: 14px; line-height: 1.3; font-weight: 600;
+    }
+    .xcm-card-domain { font-size: 12px; line-height: 1.25; opacity: .7; overflow-wrap: anywhere; }
 
     .xcm-trigger {
       display: inline-flex; align-items: center; justify-content: center; gap: 14px;
@@ -81,8 +104,11 @@
       #xcm-launch .xcm-trigger-label { display: none; }
       #xcm-launch { min-width: 46px; }
     }
-    .xcm-post-trigger { width: 34px; height: 34px; flex: none; font-size: 16px; }
-    .xcm-post-trigger.xcm-active .xcm-icon::after { background: #82bd9b; }
+    .xcm-post-trigger {
+      width: 32px; height: 32px; padding: 0; flex: none; align-self: center;
+      font-size: 17px; color: #71767b;
+    }
+    .xcm-post-trigger.xcm-active .xcm-icon::after { background: #5eab84; }
 
     .xcm-menu {
       --paper: #fbf8f0; --paper-2: #efe9da; --ink: #141414; --soft: #5b584f;
@@ -362,22 +388,60 @@
     if (launch.previousElementSibling !== grok) grok.after(launch);
   }
 
+  function previewCard(img, source, post) {
+    const media = img.closest(CARD_MEDIA);
+    const enclosingLink = img.closest('a[href], [role="link"]');
+    const shortLink = enclosingLink?.matches('a[href*="t.co/"]') && !enclosingLink.closest(TEXT);
+    const looksLikePreview = media || shortLink || /card_img/i.test(source) || img.alt === 'Card image';
+    const root = img.closest(CARD) ?? (looksLikePreview ? enclosingLink : null);
+    if (!root || root === post || !post.contains(root)) return null;
+    if (root.querySelector(VIDEO + ', button, [role="button"], ' + TEXT + ', ' + QUOTE)) return null;
+    const link = root.matches('a[href], [role="link"]') ? root
+      : root.querySelector('a[href], [role="link"]');
+    if (!link) return null;
+
+    const leaves = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const lines = [];
+    while (leaves.nextNode()) {
+      const line = leaves.currentNode.textContent.trim();
+      if (line) lines.push(line);
+    }
+    const domainIndex = lines.findIndex(line => /^from(?:\s+\S|$)/i.test(line));
+    let domain = root.querySelector('[data-testid$=".domain"]')?.textContent.trim();
+    if (!domain && domainIndex >= 0) {
+      domain = lines[domainIndex].replace(/^from\s*/i, '') || lines[domainIndex + 1];
+    }
+    const href = link.matches('a[href]') && /^https?:\/\//i.test(link.href) ? link.href : '';
+    if (!domain && href) {
+      const host = new URL(href).hostname.replace(/^www\./i, '');
+      if (host !== 't.co') domain = host;
+    }
+    const titleElement = root.querySelector('[data-testid="card.title"], [data-testid$=".title"]');
+    const title = titleElement?.textContent.trim() || link.getAttribute('title')
+      || lines.find((line, index) => index !== domainIndex && line !== domain) || 'Linked article';
+    return { img, source, root, link, href, title, domain, kind: 'preview' };
+  }
+
   function candidates(post, options, id) {
     if (!options.photo && !options.preview) return [];
     const items = [];
+    const cards = new Set();
     for (const img of post.querySelectorAll('img')) {
-      if (!belongsTo(img, post) || img.closest('.xcm-thumbs, [data-testid="videoPlayer"], [data-testid="videoComponent"]')) continue;
+      if (!belongsTo(img, post) || img.closest('.xcm-thumbs, .xcm-card, ' + VIDEO)) continue;
       const source = img.currentSrc || img.getAttribute('src');
       if (!source || /profile_images|emoji|profile_banners|tweet_video_thumb|ext_tw_video_thumb|amplify_video_thumb/i.test(source)) continue;
       const photoLink = img.closest('a[href*="/photo/"]');
       const photoContainer = img.closest('[data-testid="tweetPhoto"]');
       const ownPhoto = photoLink && path(photoLink).includes('/status/' + id + '/photo/');
-      const card = img.closest('[data-testid="card.wrapper"], a[href*="t.co/"]');
+      const card = img.closest(CARD + ', ' + CARD_MEDIA + ', a[href*="t.co/"]');
       if (options.photo && (ownPhoto || (!photoLink && photoContainer && !card))) {
         items.push({ img, source, href: ownPhoto ? photoLink.href : source, kind: 'photo', root: ownPhoto ? photoLink : photoContainer });
-      } else if (options.preview && (card || /card_img/i.test(source) || img.alt === 'Card image')) {
-        const link = card?.matches('a[href]') ? card : card?.querySelector('a[href]') ?? img.closest('a[href]');
-        if (link) items.push({ img, source, href: link.href, kind: 'preview', root: img });
+      } else if (options.preview) {
+        const preview = previewCard(img, source, post);
+        if (preview && !cards.has(preview.root)) {
+          cards.add(preview.root);
+          items.push(preview);
+        }
       }
     }
     return items;
@@ -390,7 +454,7 @@
       const parent = node.parentElement;
       if (!parent || parent === post || parent.matches(protectedContent) || parent.querySelector(protectedContent) || parent.textContent.trim()) break;
       if ([...parent.querySelectorAll('img')].some(img => !images.has(img))) break;
-      if (item.kind === 'preview' && (parent.matches('a, [role="link"], [data-testid="card.wrapper"]') || parent.querySelector('button, [role="button"]'))) break;
+      if (parent.matches(CARD) || parent.querySelector(CARD)) break;
       node = parent;
     }
     return node;
@@ -398,26 +462,58 @@
 
   function restore(previous) {
     previous?.thumbs?.remove();
+    for (const card of previous?.cards ?? []) card.remove();
     for (const node of previous?.hidden ?? []) node.classList.remove('xcm-hidden');
     previous?.grid?.classList.remove('xcm-grid');
     previous?.text?.classList.remove('xcm-text');
   }
 
   function placePostControl(post, control) {
-    const grok = [...post.querySelectorAll('[data-testid="grok"], [data-testid="grokImg"], [data-testid="grokButton"], [aria-label^="Grok" i]')]
+    const grok = [...post.querySelectorAll('[data-testid*="grok" i], [aria-label*="grok" i], [title*="grok" i]')]
       .map(node => node.closest('button, [role="button"], a[href]'))
       .find(node => node && belongsTo(node, post));
-    const actions = [...post.querySelectorAll('[role="group"]')].find(node => belongsTo(node, post));
-    const sibling = grok?.parentElement !== actions && grok?.parentElement?.parentElement === actions
-      ? grok.parentElement
-      : grok;
-    if (sibling) {
-      if (control.previousElementSibling !== sibling) sibling.after(control);
-    } else if (actions) {
-      if (control.parentElement !== actions) actions.append(control);
+    const overflow = [...post.querySelectorAll('[data-testid="caret"]')].find(node => belongsTo(node, post));
+    if (grok && overflow) {
+      // The two header controls can be wrapped independently by X.
+      let branch = grok;
+      while (branch.parentElement !== post && !branch.parentElement.contains(overflow)) branch = branch.parentElement;
+      if (branch.parentElement !== post) {
+        if (control.previousElementSibling !== branch) branch.after(control);
+        return;
+      }
+    }
+    if (overflow) {
+      const wrapper = overflow.parentElement;
+      const anchor = wrapper !== post && wrapper.children.length === 1 ? wrapper : overflow;
+      if (anchor.previousElementSibling !== control) anchor.before(control);
+    } else if (grok) {
+      const wrapper = grok.parentElement;
+      const anchor = wrapper.children.length === 1 && wrapper.parentElement?.matches('[role="group"]') ? wrapper : grok;
+      if (control.previousElementSibling !== anchor) anchor.after(control);
     } else if (control.parentElement !== post) {
       post.append(control);
     }
+  }
+
+  function linkPreview(item, size) {
+    const preview = item.href
+      ? make('a', '', 'xcm-card')
+      : button('', () => item.link.click(), 'xcm-card');
+    if (item.href) {
+      preview.href = item.href;
+      preview.target = '_blank';
+      preview.rel = 'noopener noreferrer';
+      preview.addEventListener('click', event => event.stopPropagation());
+    }
+    preview.style.setProperty('--xcm-card-size', Math.round(Math.min(66, Math.max(44, size * .55))) + 'px');
+    const image = make('img');
+    image.src = item.source;
+    image.alt = '';
+    const copy = make('span', '', 'xcm-card-copy');
+    copy.append(make('span', item.title, 'xcm-card-title'));
+    if (item.domain) copy.append(make('span', item.domain, 'xcm-card-domain'));
+    preview.append(image, copy);
+    return preview;
   }
 
   function process(post) {
@@ -435,7 +531,7 @@
     const options = config(handle);
     const text = [...post.querySelectorAll(TEXT)].find(node => belongsTo(node, post));
     const items = candidates(post, options, id);
-    const signature = JSON.stringify([handle, id, options, items.map(item => [item.kind, item.source, item.href])]);
+    const signature = JSON.stringify([handle, id, options, items.map(item => [item.kind, item.source, item.href, item.title, item.domain])]);
     const control = previous?.handle === handle ? previous.control : trigger(
       'Media layout for @' + handle,
       anchor => {
@@ -448,32 +544,48 @@
     placePostControl(post, control);
     control.classList.toggle('xcm-active', options.photo || options.preview);
     if (previous?.signature === signature && previous.text === text
-      && items.every((item, index) => item.img === previous.images[index])
-      && (!previous.thumbs || post.contains(previous.thumbs))) return;
+      && items.every((item, index) => {
+        const oldItem = previous.items[index];
+        return item.img === oldItem.img && item.root === oldItem.root && item.link === oldItem.link;
+      })
+      && (!previous.thumbs || post.contains(previous.thumbs))
+      && previous.cards.every(card => post.contains(card))) return;
 
     restore(previous);
-    const next = { handle, signature, control, text, images: items.map(item => item.img), hidden: [] };
+    const next = { handle, signature, control, text, items, hidden: [], cards: [] };
     state.set(post, next);
     if (!items.length) return;
 
-    const images = new Set(next.images);
-    const targets = [...new Set(items.map(item => collapse(item, post, images)))].filter(node =>
+    const size = Math.max(64, Math.min(140, Number(options.size) || 96));
+    for (const item of items.filter(item => item.kind === 'preview')) {
+      if (item.root.contains(text) || item.root.contains(control)) continue;
+      const preview = linkPreview(item, size);
+      item.root.before(preview);
+      item.root.classList.add('xcm-hidden');
+      next.cards.push(preview);
+      next.hidden.push(item.root);
+    }
+
+    const photos = items.filter(item => item.kind === 'photo');
+    if (!photos.length) return;
+    const images = new Set(photos.map(item => item.img));
+    const targets = [...new Set(photos.map(item => collapse(item, post, images)))].filter(node =>
       !node.contains(text) && !node.contains(control)
     );
     if (!targets.length) return;
     const thumbs = make('div', '', 'xcm-thumbs');
-    thumbs.style.setProperty('--xcm-size', Math.max(64, Math.min(140, Number(options.size) || 96)) + 'px');
+    thumbs.style.setProperty('--xcm-size', size + 'px');
     thumbs.addEventListener('click', event => event.stopPropagation());
-    for (const item of items) {
+    for (const item of photos) {
       if (!targets.some(target => target.contains(item.img))) continue;
       const link = make('a');
       link.href = item.href;
-      link.title = item.kind === 'photo' ? 'Open full photo' : 'Open linked article';
+      link.title = 'Open full photo';
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
       const image = make('img');
       image.src = item.source;
-      image.alt = item.img.alt || (item.kind === 'photo' ? 'Photo' : 'Link preview');
+      image.alt = item.img.alt || 'Photo';
       link.append(image);
       thumbs.append(link);
     }
@@ -490,7 +602,7 @@
       targets[0].before(thumbs);
     }
     next.thumbs = thumbs;
-    next.hidden = targets;
+    next.hidden.push(...targets);
     for (const node of targets) node.classList.add('xcm-hidden');
   }
 
@@ -522,9 +634,12 @@
   window.addEventListener('resize', position);
   window.addEventListener('scroll', position, { passive: true });
   new MutationObserver(records => {
-    if (records.some(record => !record.target.closest?.('.xcm-menu, .xcm-trigger, .xcm-thumbs'))) schedule();
+    if (records.some(record => {
+      const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
+      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-thumbs, .xcm-card');
+    })) schedule();
   }).observe(document.body, {
-    subtree: true, childList: true, attributes: true,
+    subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label'],
   });
   setInterval(schedule, 1800);
