@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.2.0
+// @version      2.2.1
 // @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -467,6 +467,19 @@
   }
 
   function placePostControl(post, control) {
+    const reference = insertPostControl(post, control);
+    // X offsets its header buttons with negative margins, so line the icon up by measuring.
+    const target = reference?.getBoundingClientRect(), own = control.getBoundingClientRect();
+    if (!target?.height || !own.height) return;
+    const current = Number(control.dataset.xcmShift) || 0;
+    const shift = Math.round(current + (target.top + target.height / 2) - (own.top + own.height / 2));
+    if (shift !== current) {
+      control.dataset.xcmShift = shift;
+      control.style.translate = shift ? '0 ' + shift + 'px' : '';
+    }
+  }
+
+  function insertPostControl(post, control) {
     const grok = [...post.querySelectorAll('[data-testid*="grok" i], [aria-label*="grok" i], [title*="grok" i]')]
       .map(node => node.closest('button, [role="button"], a[href]'))
       .find(node => node && belongsTo(node, post));
@@ -478,7 +491,7 @@
       while (branch.parentElement !== post && !branch.parentElement.contains(overflow)) branch = branch.parentElement;
       if (branch.parentElement !== post) {
         if (control.previousElementSibling !== branch) branch.after(control);
-        return;
+        return overflow;
       }
     }
     control.classList.toggle('xcm-push', !!overflow && !grok);
@@ -486,13 +499,16 @@
       const wrapper = overflow.parentElement;
       const anchor = wrapper !== post && wrapper.children.length === 1 ? wrapper : overflow;
       if (anchor.previousElementSibling !== control) anchor.before(control);
+      return overflow;
     } else if (grok) {
       const wrapper = grok.parentElement;
       const anchor = wrapper.children.length === 1 && wrapper.parentElement?.matches('[role="group"]') ? wrapper : grok;
       if (control.previousElementSibling !== anchor) anchor.after(control);
+      return grok;
     } else if (control.parentElement !== post) {
       post.append(control);
     }
+    return null;
   }
 
   function thumbnail(item) {
