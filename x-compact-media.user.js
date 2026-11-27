@@ -1,17 +1,19 @@
 // ==UserScript==
-// @name         X – Selective Media Hider
+// @name         X Plus
 // @namespace    local.x.selective-media
-// @version      2.3.4
-// @description  Compact photos and link previews for selected X accounts.
+// @version      3.0.0
+// @description  Fixes and tweaks for X: compact media for chosen accounts, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addStyle
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      cdn.jsdelivr.net
 // @run-at       document-idle
-// @updateURL    https://raw.githubusercontent.com/tokendeprived/userscripts/main/x-compact-media.user.js
-// @downloadURL  https://raw.githubusercontent.com/tokendeprived/userscripts/main/x-compact-media.user.js
+// @updateURL    https://raw.githubusercontent.com/tokendeprived/userscripts/main/x-plus.user.js
+// @downloadURL  https://raw.githubusercontent.com/tokendeprived/userscripts/main/x-plus.user.js
 // ==/UserScript==
 (() => {
   'use strict';
@@ -37,6 +39,8 @@
   }) ?? {};
   settings.accounts = Object.assign(Object.create(null), settings.accounts);
   const state = new WeakMap();
+  const FLAG_FONT_URL = 'https://cdn.jsdelivr.net/npm/country-flag-emoji-polyfill@0.1.10/dist/TwemojiCountryFlags.woff2';
+  const FLAG_FONT_KEY = 'x-plus-flag-font';
   let menu, menuAnchor, pending = false;
 
   GM_addStyle(`
@@ -363,6 +367,18 @@
     };
     pause.append(pauseInput, document.createTextNode('Pause all layouts'));
     panel.append(pause);
+
+    const flags = make('label');
+    const flagsInput = make('input');
+    flagsInput.type = 'checkbox';
+    flagsInput.checked = settings.flags !== false;
+    flagsInput.onchange = () => {
+      settings.flags = flagsInput.checked;
+      GM_setValue(KEY, settings);
+      fixFlags();
+    };
+    flags.append(flagsInput, document.createTextNode('Show country flag emoji'));
+    panel.append(flags);
 
     const handles = Object.keys(settings.accounts).sort();
     if (!handles.length) {
@@ -798,7 +814,7 @@
       try {
         process(post);
       } catch (error) {
-        console.warn('[X compact media]', error);
+        console.warn('[X Plus]', error);
       }
     }
     if (menu && !menuAnchor.isConnected) close();
@@ -827,6 +843,83 @@
     subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label'],
   });
+  function nativeFlags() {
+    // Windows draws flags as two grey letters; a colored pixel means the system font has real flags.
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 32;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    if (!context) return true;
+    context.font = '28px sans-serif';
+    context.textBaseline = 'top';
+    context.fillText('\u{1F1FA}\u{1F1F8}', 0, 0);
+    const pixels = context.getImageData(0, 0, 32, 32).data;
+    for (let index = 0; index < pixels.length; index += 4) {
+      if (pixels[index + 3] && (pixels[index] !== pixels[index + 1] || pixels[index + 1] !== pixels[index + 2])) return true;
+    }
+    return false;
+  }
+
+  function applyFlagFont(data) {
+    document.getElementById('xcm-flags')?.remove();
+    const flagFace = 'src: url(data:font/woff2;base64,' + data + ') format("woff2"); font-weight: 100 900; font-display: swap;'
+      + ' unicode-range: U+1F1E6-1F1FF, U+1F3F4, U+E0062-E007F;';
+    // X's font list reaches these system fonts before any emoji font, and Segoe UI draws
+    // flags as letters. Each family is redefined as its own local faces plus a flags-only face.
+    const families = {
+      'Segoe UI': [[300, 'Segoe UI Light'], [400, 'Segoe UI'], [600, 'Segoe UI Semibold'], [700, 'Segoe UI Bold'], [900, 'Segoe UI Black']],
+      'Segoe UI Emoji': [['100 900', 'Segoe UI Emoji']],
+      Arial: [[400, 'Arial'], [700, 'Arial Bold'], [900, 'Arial Black']],
+      Helvetica: [['100 900', 'Helvetica']],
+      Roboto: [['100 900', 'Roboto']],
+    };
+    const css = [];
+    for (const [family, faces] of Object.entries(families)) {
+      for (const [weight, local] of faces) {
+        css.push(`@font-face { font-family: "${family}"; src: local("${local}"); font-weight: ${weight}; }`);
+      }
+      css.push(`@font-face { font-family: "${family}"; ${flagFace} }`);
+    }
+    const style = make('style');
+    style.id = 'xcm-flags';
+    style.textContent = css.join('\n');
+    document.head.append(style);
+  }
+
+  function fixFlags() {
+    if (settings.flags === false) {
+      document.getElementById('xcm-flags')?.remove();
+      return;
+    }
+    if (document.getElementById('xcm-flags') || nativeFlags()) return;
+    const cached = GM_getValue(FLAG_FONT_KEY, null);
+    if (cached?.url === FLAG_FONT_URL && cached.data) {
+      applyFlagFont(cached.data);
+      return;
+    }
+    // X only allows fonts from its own servers or data: URLs, so fetch once and keep the bytes.
+    GM_xmlhttpRequest({
+      method: 'GET',
+      url: FLAG_FONT_URL,
+      responseType: 'arraybuffer',
+      onload: response => {
+        if (response.status !== 200 || !response.response) return;
+        const bytes = new Uint8Array(response.response);
+        let binary = '';
+        for (let index = 0; index < bytes.length; index += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+        }
+        const data = btoa(binary);
+        GM_setValue(FLAG_FONT_KEY, { url: FLAG_FONT_URL, data });
+        if (settings.flags !== false) applyFlagFont(data);
+      },
+    });
+  }
+
+  try {
+    fixFlags();
+  } catch (error) {
+    console.warn('[X Plus] flag fix', error);
+  }
   setInterval(schedule, 1800);
   schedule();
 })();
