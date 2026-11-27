@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.2.1
+// @version      2.3.0
 // @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addStyle
+// @grant        GM_registerMenuCommand
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/tokendeprived/userscripts/main/x-compact-media.user.js
 // @downloadURL  https://raw.githubusercontent.com/tokendeprived/userscripts/main/x-compact-media.user.js
@@ -56,12 +57,12 @@
     .xcm-thumb img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
     .xcm-thumb:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 
-    .xcm-trigger {
+    :where(.xcm-trigger) {
       display: inline-flex; align-items: center; justify-content: center; gap: 14px;
       border: 0; background: transparent; color: inherit; border-radius: 999px;
       font: inherit; line-height: 1; cursor: pointer; -webkit-appearance: none;
     }
-    .xcm-trigger:hover, .xcm-trigger[aria-expanded="true"] {
+    :where(.xcm-trigger:not(.xcm-mirror)):hover, :where(.xcm-trigger:not(.xcm-mirror))[aria-expanded="true"] {
       background: color-mix(in srgb, currentColor 9%, transparent);
     }
     .xcm-trigger:focus-visible { outline: 2px dashed currentColor; outline-offset: 2px; }
@@ -77,15 +78,21 @@
       content: ""; position: absolute; width: .14em; height: .14em;
       top: .13em; right: .12em; background: currentColor;
     }
-    #xcm-launch {
+    #xcm-launch.xcm-mirror { text-decoration: none; }
+    #xcm-launch.xcm-mirror .xcm-trigger-label { display: none; }
+    #xcm-launch.xcm-float {
+      position: fixed; left: 12px; bottom: 12px; z-index: 2147483646;
+      background: color-mix(in srgb, currentColor 12%, #000); color: #e7e9ea;
+    }
+    #xcm-launch:not(.xcm-mirror) {
       min-height: 46px; align-self: flex-start; padding: 10px 12px;
       font: 400 19px / 1.25 system-ui, sans-serif; white-space: nowrap;
     }
-    #xcm-launch .xcm-icon { font-size: 23px; }
-    #xcm-launch.xcm-icon-only .xcm-trigger-label { display: none; }
+    #xcm-launch:not(.xcm-mirror) .xcm-icon { font-size: 23px; }
+    #xcm-launch.xcm-icon-only .xcm-trigger-label, #xcm-launch.xcm-float .xcm-trigger-label { display: none; }
     @media (max-width: 1264px) {
       #xcm-launch .xcm-trigger-label { display: none; }
-      #xcm-launch { min-width: 46px; }
+      #xcm-launch:not(.xcm-mirror) { min-width: 46px; }
     }
     .xcm-post-trigger {
       width: 32px; height: 32px; padding: 0; flex: none; align-self: center;
@@ -125,6 +132,11 @@
     }
     .xcm-accounts { display: grid; gap: 7px; }
     .xcm-account-row { justify-content: space-between; }
+    .xcm-account-row > .xcm-handle { flex: 1; justify-content: flex-start; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .xcm-account-row label { gap: 4px; font-size: 12px; white-space: nowrap; }
+    .xcm-account-row input[type="checkbox"] { width: 14px; height: 14px; }
+    .xcm-count { font-weight: 700; color: var(--ink) !important; }
+    .xcm-paused { padding: 6px 8px; background: var(--butter); border: 1px solid var(--ink); }
     .xcm-actions { flex-wrap: wrap; }
     .xcm-panel-button {
       display: inline-flex; align-items: center; justify-content: center;
@@ -171,7 +183,7 @@
 
   function path(anchor) {
     try {
-      return new URL(anchor.getAttribute('href'), location.href).pathname;
+      return new URL(anchor.getAttribute('href'), document.baseURI).pathname;
     } catch {
       return '';
     }
@@ -201,8 +213,13 @@
     return visiblePosts;
   }
 
-  function config(handle) {
+  function stored(handle) {
     return { photo: false, preview: false, size: 96, ...settings.accounts[handle] };
+  }
+
+  function config(handle) {
+    const value = stored(handle);
+    return settings.paused ? { ...value, photo: false, preview: false } : value;
   }
 
   function save(handle, value) {
@@ -264,9 +281,10 @@
     menu?.focus({ preventScroll: true });
   }
 
-  function edit(handle, anchor) {
+  function edit(handle, anchor, fromManager = false) {
     const panel = popup(anchor, '@' + handle);
-    const current = config(handle);
+    const current = stored(handle);
+    if (settings.paused) panel.append(make('p', 'All layouts are paused. Resume them from Accounts.', 'xcm-paused'));
     for (const [key, label] of [['photo', 'Compact photos'], ['preview', 'Compact link previews']]) {
       const row = make('label');
       const input = make('input');
@@ -300,14 +318,14 @@
     actions.append(
       button('Both', () => {
         save(handle, { ...current, photo: true, preview: true });
-        edit(handle, anchor);
+        edit(handle, anchor, fromManager);
       }, 'xcm-panel-button xcm-primary'),
       button('Normal layout', () => {
         save(handle, { ...current, photo: false, preview: false });
-        edit(handle, anchor);
+        edit(handle, anchor, fromManager);
       })
     );
-    if (anchor === launch) actions.append(button('Accounts', () => manager(anchor)));
+    if (fromManager || anchor === launch) actions.append(button('All accounts', () => manager(anchor)));
     panel.append(sliderLabel, size, actions);
     show();
   }
@@ -319,28 +337,62 @@
     input.required = true;
     input.pattern = '@?[A-Za-z0-9_]{1,15}';
     input.placeholder = '@username';
-    input.setAttribute('aria-label', 'X username');
-    const add = make('button', 'Set up', 'xcm-panel-button xcm-primary');
+    input.setAttribute('aria-label', 'X username to add');
+    const add = make('button', 'Add', 'xcm-panel-button xcm-primary');
     add.type = 'submit';
     form.append(input, add);
     form.addEventListener('submit', event => {
       event.preventDefault();
-      edit(input.value.replace(/^@/, '').toLowerCase(), anchor);
+      const handle = input.value.trim().replace(/^@/, '').toLowerCase();
+      // New accounts start with both layouts on; the editor that opens can narrow it.
+      if (!settings.accounts[handle]) save(handle, { ...stored(handle), photo: true, preview: true });
+      edit(handle, anchor, true);
     });
     panel.append(form);
+
+    const pause = make('label');
+    const pauseInput = make('input');
+    pauseInput.type = 'checkbox';
+    pauseInput.checked = !!settings.paused;
+    pauseInput.onchange = () => {
+      settings.paused = pauseInput.checked;
+      GM_setValue(KEY, settings);
+      schedule();
+    };
+    pause.append(pauseInput, document.createTextNode('Pause all layouts'));
+    panel.append(pause);
+
     const handles = Object.keys(settings.accounts).sort();
     if (!handles.length) {
-      panel.append(make('p', 'Add an account here or use the media icon on a post.'));
+      panel.append(make('p', 'No accounts yet. Add one above or use the media icon on a post.'));
     } else {
+      panel.append(make('p', handles.length + (handles.length === 1 ? ' account' : ' accounts'), 'xcm-count'));
       const rows = make('div', '', 'xcm-accounts');
       for (const handle of handles) {
         const row = make('div', '', 'xcm-account-row');
-        const remove = button('Remove', () => {
+        const current = stored(handle);
+        const name = button('@' + handle, () => edit(handle, anchor, true), 'xcm-panel-button xcm-handle');
+        name.title = 'Edit @' + handle;
+        const toggles = [['photo', 'Photos'], ['preview', 'Links']].map(([key, label]) => {
+          const toggle = make('label');
+          const box = make('input');
+          box.type = 'checkbox';
+          box.checked = current[key];
+          box.setAttribute('aria-label', label + ' for @' + handle);
+          box.onchange = () => {
+            current[key] = box.checked;
+            save(handle, current);
+          };
+          toggle.append(box, document.createTextNode(label));
+          return toggle;
+        });
+        const remove = button('×', () => {
           save(handle, { photo: false, preview: false });
           manager(anchor);
-        });
+        }, 'xcm-panel-button xcm-dismiss');
+        remove.title = 'Remove @' + handle;
         remove.setAttribute('aria-label', 'Remove @' + handle);
-        row.append(button('@' + handle, () => edit(handle, anchor)), remove);
+        row.append(name, ...toggles, remove);
         rows.append(row);
       }
       panel.append(rows);
@@ -348,28 +400,135 @@
     show();
   }
 
-  const launch = trigger('Media layouts', anchor => {
+  function toggleManager(anchor) {
     if (menuAnchor === anchor) close(true);
     else manager(anchor);
-  }, 'xcm-nav-trigger');
-  launch.id = 'xcm-launch';
-  launch.append(make('span', 'Media layouts', 'xcm-trigger-label'));
+  }
+
+  const ownLaunch = trigger('Media layouts', toggleManager, 'xcm-nav-trigger');
+  ownLaunch.id = 'xcm-launch';
+  ownLaunch.append(make('span', 'Media layouts', 'xcm-trigger-label'));
+  let launch = ownLaunch, launchRoot = ownLaunch, mirrored = null;
+
+  function findGrokLink() {
+    const exact = document.querySelector('[data-testid="AppTabBar_Grok_Link"]');
+    if (exact) return exact;
+    const navigation = document.querySelector('header nav, nav[aria-label="Primary"]');
+    const scope = navigation ?? document;
+    return [...scope.querySelectorAll('a[href]')].find(anchor => /^\/i\/grok(?:\/|$)/.test(path(anchor))
+      && !anchor.closest('article, main, [role="dialog"], .xcm-menu'));
+  }
+
+  function outerWrapper(node) {
+    // Climb single-child wrappers so the copy lands as a sibling tile, not inside Grok's tile.
+    let top = node;
+    for (let depth = 0; depth < 3; depth++) {
+      const parent = top.parentElement;
+      if (!parent || parent.children.length !== 1 || parent.matches('nav, header, ul, ol, body')) break;
+      top = parent;
+    }
+    return top;
+  }
+
+  function mirrorTile(grok) {
+    // X's newer sidebar draws icon-only tiles, so copy Grok's tile and swap in this script's icon.
+    const top = outerWrapper(grok);
+    const tile = grok.cloneNode(true);
+    for (const node of [tile, ...tile.querySelectorAll('*')]) {
+      for (const { name } of [...node.attributes]) {
+        if (name === 'id' || name === 'href' || name.startsWith('aria-') || name.startsWith('data-')) node.removeAttribute(name);
+      }
+    }
+    const svg = grok.querySelector('svg');
+    const icon = make('span', '', 'xcm-icon');
+    icon.setAttribute('aria-hidden', 'true');
+    if (svg) {
+      const box = svg.getBoundingClientRect();
+      icon.style.fontSize = Math.round(box.width || 24) + 'px';
+      icon.style.color = getComputedStyle(svg).color;
+      tile.querySelector('svg').replaceWith(icon);
+    } else {
+      tile.prepend(icon);
+    }
+    // An expanded sidebar shows "Grok" beside the icon; reuse that text slot for this label.
+    const walker = document.createTreeWalker(tile, NodeFilter.SHOW_TEXT);
+    const texts = [];
+    while (walker.nextNode()) if (walker.currentNode.textContent.trim()) texts.push(walker.currentNode);
+    texts.forEach((node, index) => index ? node.remove() : node.textContent = 'Media layouts');
+    tile.id = 'xcm-launch';
+    tile.classList.add('xcm-mirror');
+    tile.setAttribute('role', 'button');
+    tile.tabIndex = 0;
+    tile.title = 'Media layouts';
+    tile.setAttribute('aria-label', 'Media layouts');
+    tile.setAttribute('aria-haspopup', 'dialog');
+    tile.setAttribute('aria-controls', 'xcm-menu');
+    tile.setAttribute('aria-expanded', 'false');
+    tile.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleManager(tile);
+    });
+    tile.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      toggleManager(tile);
+    });
+    let root = tile;
+    for (let node = grok; node !== top; node = node.parentElement) {
+      const shell = node.parentElement.cloneNode(false);
+      for (const { name } of [...shell.attributes]) {
+        if (name === 'id' || name.startsWith('aria-') || name.startsWith('data-')) shell.removeAttribute(name);
+      }
+      shell.append(root);
+      root = shell;
+    }
+    return { tile, root, top };
+  }
 
   function mountLauncher() {
-    const exact = document.querySelector('[data-testid="AppTabBar_Grok_Link"]');
-    const navigation = document.querySelector('header nav, nav[aria-label="Primary"]');
-    const bar = navigation ?? document.querySelector('header[role="banner"], header');
-    const grok = exact ?? [...(bar?.querySelectorAll('a[href]') ?? [])]
-      .find(anchor => /^\/i\/grok(?:\/|$)/.test(path(anchor)));
-    if (!grok) {
-      // A recognized navigation item still provides access on layouts without Grok.
-      const home = bar?.querySelector('[data-testid="AppTabBar_Home_Link"], a[href="/home"]');
-      if (home && launch.previousElementSibling !== home) home.after(launch);
-      else if (!home && launch.isConnected) launch.remove();
+    const grok = findGrokLink();
+    if (grok && !grok.matches('[data-testid]')) {
+      if (mirrored?.grok !== grok || !mirrored.root.isConnected || mirrored.top.nextElementSibling !== mirrored.root) {
+        if (menuAnchor === launch) close();
+        mirrored?.root.remove();
+        ownLaunch.remove();
+        const copy = mirrorTile(grok);
+        mirrored = { grok, ...copy };
+        copy.top.after(copy.root);
+        launch = copy.tile;
+        launchRoot = copy.root;
+      }
       return;
     }
-    launch.classList.toggle('xcm-icon-only', !grok.textContent.trim());
-    if (launch.previousElementSibling !== grok) grok.after(launch);
+    if (mirrored) {
+      mirrored.root.remove();
+      mirrored = null;
+    }
+    launch = launchRoot = ownLaunch;
+    ownLaunch.classList.remove('xcm-float');
+    if (grok) {
+      ownLaunch.classList.toggle('xcm-icon-only', !grok.textContent.trim());
+      if (ownLaunch.previousElementSibling !== grok) grok.after(ownLaunch);
+      return;
+    }
+    // A recognized navigation item still provides access on layouts without Grok.
+    const bar = document.querySelector('header nav, nav[aria-label="Primary"], header[role="banner"], header');
+    const home = bar?.querySelector('[data-testid="AppTabBar_Home_Link"], a[href="/home"]');
+    if (home) {
+      if (ownLaunch.previousElementSibling !== home) home.after(ownLaunch);
+      return;
+    }
+    // No sidebar found: keep a small floating button so the settings stay reachable.
+    ownLaunch.classList.add('xcm-float');
+    if (ownLaunch.parentElement !== document.body) document.body.append(ownLaunch);
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Media layouts: manage accounts', () => {
+      mountLauncher();
+      manager(launch);
+    });
   }
 
   function photoFor(img, post) {
@@ -625,7 +784,7 @@
   }
 
   document.addEventListener('click', event => {
-    if (!event.target.closest?.('.xcm-menu, .xcm-trigger')) close();
+    if (!event.target.closest?.('.xcm-menu, .xcm-trigger, .xcm-mirror')) close();
   });
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') close(true);
@@ -635,7 +794,7 @@
   new MutationObserver(records => {
     if (records.some(record => {
       const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
-      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-thumbs');
+      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-mirror, .xcm-thumbs');
     })) schedule();
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
