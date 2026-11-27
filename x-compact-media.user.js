@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X – Selective Media Hider
 // @namespace    local.x.selective-media
-// @version      2.1.1
+// @version      2.1.2
 // @description  Compact photos and link previews for selected X accounts.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -39,39 +39,22 @@
 
   GM_addStyle(`
     .xcm-hidden { display: none !important; }
-    .xcm-grid {
-      display: grid !important; grid-template-columns: minmax(0, 1fr) auto !important;
-      gap: 4px 10px !important; align-items: start !important;
+    .xcm-layout {
+      display: flex !important; flex-flow: row wrap !important;
+      column-gap: 12px !important; align-items: flex-start !important;
     }
-    .xcm-grid > * { grid-column: 1 / -1; }
-    .xcm-grid > .xcm-text { grid-column: 1; min-width: 0; overflow-wrap: anywhere; }
+    .xcm-layout > * { flex: 0 1 100%; min-width: 0; }
+    .xcm-layout > .xcm-text { flex: 1 1 260px; overflow-wrap: anywhere; }
     .xcm-thumbs { display: flex; flex-wrap: wrap; gap: 5px; margin-block: 6px; }
-    .xcm-grid > .xcm-thumbs { grid-column: 2; flex-direction: column; margin: 0; }
-    .xcm-thumbs a {
-      display: block; width: min(var(--xcm-size), 35vw); border: 1px solid #53647180;
-      border-radius: 8px; overflow: hidden; line-height: 0;
+    .xcm-layout > .xcm-thumbs { flex: 0 0 auto; flex-direction: column; }
+    .xcm-thumb {
+      display: block; box-sizing: border-box; width: min(var(--xcm-size), 35vw);
+      padding: 0; border: 1px solid #53647180; border-radius: 8px; overflow: hidden;
+      background: transparent; line-height: 0; cursor: pointer;
     }
-    .xcm-thumbs img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
-    .xcm-card {
-      display: flex; align-items: center; gap: 10px; width: 100%; box-sizing: border-box;
-      padding: 6px 10px 6px 6px; margin-block: 8px; border-radius: 10px; cursor: pointer;
-      border: 1px solid color-mix(in srgb, currentColor 17%, transparent);
-      background: color-mix(in srgb, currentColor 3%, transparent);
-      color: inherit; text-decoration: none; text-align: left; font: inherit;
-    }
-    .xcm-card:hover, .xcm-card:focus-visible {
-      background: color-mix(in srgb, currentColor 7%, transparent);
-    }
-    .xcm-card img {
-      display: block; width: var(--xcm-card-size); height: var(--xcm-card-size);
-      flex: none; border-radius: 5px; object-fit: cover;
-    }
-    .xcm-card-copy { display: grid; gap: 3px; min-width: 0; }
-    .xcm-card-title {
-      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
-      overflow: hidden; overflow-wrap: anywhere; font-size: 14px; line-height: 1.3; font-weight: 600;
-    }
-    .xcm-card-domain { font-size: 12px; line-height: 1.25; opacity: .7; overflow-wrap: anywhere; }
+    .xcm-thumb.xcm-preview { width: min(var(--xcm-preview-size), 30vw); }
+    .xcm-thumb img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+    .xcm-thumb:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 
     .xcm-trigger {
       display: inline-flex; align-items: center; justify-content: center; gap: 14px;
@@ -427,7 +410,7 @@
     const items = [];
     const cards = new Set();
     for (const img of post.querySelectorAll('img')) {
-      if (!belongsTo(img, post) || img.closest('.xcm-thumbs, .xcm-card, ' + VIDEO)) continue;
+      if (!belongsTo(img, post) || img.closest('.xcm-thumbs, ' + VIDEO)) continue;
       const source = img.currentSrc || img.getAttribute('src');
       if (!source || /profile_images|emoji|profile_banners|tweet_video_thumb|ext_tw_video_thumb|amplify_video_thumb/i.test(source)) continue;
       const photoLink = img.closest('a[href*="/photo/"]');
@@ -462,9 +445,8 @@
 
   function restore(previous) {
     previous?.thumbs?.remove();
-    for (const card of previous?.cards ?? []) card.remove();
     for (const node of previous?.hidden ?? []) node.classList.remove('xcm-hidden');
-    previous?.grid?.classList.remove('xcm-grid');
+    previous?.layout?.classList.remove('xcm-layout');
     previous?.text?.classList.remove('xcm-text');
   }
 
@@ -495,25 +477,27 @@
     }
   }
 
-  function linkPreview(item, size) {
-    const preview = item.href
-      ? make('a', '', 'xcm-card')
-      : button('', () => item.link.click(), 'xcm-card');
+  function thumbnail(item) {
+    const isPreview = item.kind === 'preview';
+    const className = isPreview ? 'xcm-thumb xcm-preview' : 'xcm-thumb';
+    const thumb = item.href
+      ? make('a', '', className)
+      : button('', () => item.link.click(), className);
     if (item.href) {
-      preview.href = item.href;
-      preview.target = '_blank';
-      preview.rel = 'noopener noreferrer';
-      preview.addEventListener('click', event => event.stopPropagation());
+      thumb.href = item.href;
+      thumb.target = '_blank';
+      thumb.rel = 'noopener noreferrer';
     }
-    preview.style.setProperty('--xcm-card-size', Math.round(Math.min(66, Math.max(44, size * .55))) + 'px');
+    const label = isPreview
+      ? [item.title, item.domain].filter(Boolean).join(' · ')
+      : item.img.alt || 'Open full photo';
+    thumb.title = label;
+    thumb.setAttribute('aria-label', label);
     const image = make('img');
     image.src = item.source;
     image.alt = '';
-    const copy = make('span', '', 'xcm-card-copy');
-    copy.append(make('span', item.title, 'xcm-card-title'));
-    if (item.domain) copy.append(make('span', item.domain, 'xcm-card-domain'));
-    preview.append(image, copy);
-    return preview;
+    thumb.append(image);
+    return thumb;
   }
 
   function process(post) {
@@ -548,61 +532,43 @@
         const oldItem = previous.items[index];
         return item.img === oldItem.img && item.root === oldItem.root && item.link === oldItem.link;
       })
-      && (!previous.thumbs || post.contains(previous.thumbs))
-      && previous.cards.every(card => post.contains(card))) return;
+      && (!previous.thumbs || (post.contains(previous.thumbs)
+        && (!text || previous.thumbs.previousElementSibling === text)))) return;
 
     restore(previous);
-    const next = { handle, signature, control, text, items, hidden: [], cards: [] };
+    const next = { handle, signature, control, text, items, hidden: [] };
     state.set(post, next);
     if (!items.length) return;
 
     const size = Math.max(64, Math.min(140, Number(options.size) || 96));
-    for (const item of items.filter(item => item.kind === 'preview')) {
-      if (item.root.contains(text) || item.root.contains(control)) continue;
-      const preview = linkPreview(item, size);
-      item.root.before(preview);
-      item.root.classList.add('xcm-hidden');
-      next.cards.push(preview);
-      next.hidden.push(item.root);
-    }
-
-    const photos = items.filter(item => item.kind === 'photo');
-    if (!photos.length) return;
-    const images = new Set(photos.map(item => item.img));
-    const targets = [...new Set(photos.map(item => collapse(item, post, images)))].filter(node =>
-      !node.contains(text) && !node.contains(control)
-    );
-    if (!targets.length) return;
+    const photos = new Set(items.filter(item => item.kind === 'photo').map(item => item.img));
+    const targets = new Set();
     const thumbs = make('div', '', 'xcm-thumbs');
     thumbs.style.setProperty('--xcm-size', size + 'px');
+    thumbs.style.setProperty('--xcm-preview-size', Math.round(Math.min(96, Math.max(48, size * .75))) + 'px');
     thumbs.addEventListener('click', event => event.stopPropagation());
-    for (const item of photos) {
-      if (!targets.some(target => target.contains(item.img))) continue;
-      const link = make('a');
-      link.href = item.href;
-      link.title = 'Open full photo';
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      const image = make('img');
-      image.src = item.source;
-      image.alt = item.img.alt || 'Photo';
-      link.append(image);
-      thumbs.append(link);
+    for (const item of items) {
+      const target = item.kind === 'photo' ? collapse(item, post, photos) : item.root;
+      if ((text && target.contains(text)) || target.contains(control)) continue;
+      targets.add(target);
+      thumbs.append(thumbnail(item));
     }
+    if (!targets.size) return;
 
     if (text) {
       text.after(thumbs);
-      const grid = text.parentElement;
-      if (grid !== post && !grid.querySelector(AUTHOR + ', [role="group"]')) {
-        grid.classList.add('xcm-grid');
+      const layout = text.parentElement;
+      const { display, flexDirection } = getComputedStyle(layout);
+      if (layout !== post && (display === 'block' || (display === 'flex' && flexDirection === 'column'))) {
+        layout.classList.add('xcm-layout');
         text.classList.add('xcm-text');
-        next.grid = grid;
+        next.layout = layout;
       }
     } else {
-      targets[0].before(thumbs);
+      targets.values().next().value.before(thumbs);
     }
     next.thumbs = thumbs;
-    next.hidden.push(...targets);
+    next.hidden = targets;
     for (const node of targets) node.classList.add('xcm-hidden');
   }
 
@@ -636,7 +602,7 @@
   new MutationObserver(records => {
     if (records.some(record => {
       const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
-      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-thumbs, .xcm-card');
+      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-thumbs');
     })) schedule();
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
