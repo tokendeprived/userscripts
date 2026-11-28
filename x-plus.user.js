@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.12
+// @version      4.0.19
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -24,22 +24,105 @@
     return pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/(with_replies|reposts|media|likes|highlights|articles))?\/?$/);
   }
 
+  let foundTimelineBundle;
   function nativeTimelineBundle(pageWindow) {
     // This is the X build used in the live proof of concept. Unknown builds keep the regular rows.
-    return pageWindow.performance?.getEntriesByType?.('resource')
+    // Remember it once seen: the browser's resource log can fill up or be cleared later.
+    foundTimelineBundle ??= pageWindow.performance?.getEntriesByType?.('resource')
       ?.find(entry => entry.name === 'https://abs.twimg.com/x-web/x-web/assets/BPn6P7s6.js')?.name;
+    return foundTimelineBundle;
   }
 
   function repostContext(article) {
+    // X's newer layout: a repost icon and "<name> reposted" link above the post itself.
+    const icon = article?.querySelector(':scope > div svg[data-icon^="icon-repost"]');
+    if (icon) return icon;
     const label = article?.querySelector('[data-testid="socialContext"]');
-    return label && (label.querySelector('svg') || label.parentElement?.querySelector('svg'));
+    return label && (label.querySelector('svg') || label.parentElement?.querySelector('svg')
+      || label.parentElement?.parentElement?.querySelector('svg'));
+  }
+
+  const linkCard = '[data-testid="card.wrapper"], [data-testid^="card.layout"], [data-testid="cardPreview"]';
+
+  function renderedCardImage(article) {
+    return article?.querySelector('img[src*="pbs.twimg.com/card_img/"]')
+      || [...(article?.querySelectorAll(linkCard) ?? [])].find(card => card.querySelector('img[src^="https://"]'));
   }
 
   function startNativeTimelineRows(pageWindow) {
     const doc = pageWindow.document;
     const mounts = new Map();
     const runtimes = new Map();
+    const queries = new Map();
+    const fetching = new Set();
+    let retained = [];
     let imports, profile;
+
+    function findQuery(profile, feed) {
+      // The list's Relay fragment owner carries X's own timeline query; the same query with a
+      // cursor is what X runs for its next page.
+      const operation = feed === 'reposts' ? 'UserRepostsTimeline' : 'UserOriginalsTimeline';
+      const list = doc.getElementById((feed === 'reposts' ? 'urt:reposts:' : 'urt:profile:') + profile)?.querySelector('ul');
+      const field = list && Object.keys(list).find(key => key.startsWith('__reactFiber$'));
+      let fiber = field && list[field];
+      for (let depth = 0; fiber && depth < 60; fiber = fiber.return, depth++) {
+        const owner = fiber.memoizedProps?.timeline?.__fragmentOwner;
+        if (owner?.node?.params?.name !== operation || !owner.node.fragment || !owner.node.operation) continue;
+        for (let parent = fiber; parent; parent = parent.return) {
+          const value = parent.memoizedProps?.value;
+          const environment = value?.environment ?? value;
+          if (typeof environment?.getStore === 'function' && typeof environment.execute === 'function') {
+            return { node: owner.node, variables: owner.variables, environment };
+          }
+        }
+        return null;
+      }
+      return null;
+    }
+
+    function fetchPage(request) {
+      const origin = pageWindow.location.origin;
+      const reply = status => pageWindow.postMessage({ type: 'xplus:inline-fetch-status', session: request.session,
+        profile: request.profile, feed: request.feed, cursor: request.cursor ?? null, status }, origin);
+      const query = queries.get(request.feed);
+      if (!query) return reply('no-query');
+      const key = request.profile + ':' + request.feed + ':' + (request.cursor ?? '');
+      if (fetching.has(key)) return;
+      fetching.add(key);
+      try {
+        const handle = profileRoute(pageWindow.location.pathname)?.[1];
+        const variables = { ...query.variables, cursor: request.cursor ?? null,
+          screenName: handle?.toLowerCase() === request.profile ? handle : request.profile };
+        const sorted = Object.fromEntries(Object.keys(variables).sort().map(name => [name, variables[name]]));
+        const node = query.node;
+        const owner = { identifier: (node.params.cacheID ?? node.params.id ?? node.params.text) + JSON.stringify(sorted),
+          node, variables: sorted, cacheConfig: { force: true } };
+        const operation = {
+          fragment: { dataID: 'client:root', isWithinUnmatchedTypeRefinement: false, kind: 'SingularReaderSelector',
+            node: node.fragment, variables: sorted, owner },
+          request: owner,
+          root: { dataID: 'client:root', node: node.operation, variables: sorted },
+        };
+        // Kept while the profile is open, so the rows stay in X's store for rendering.
+        retained.push(query.environment.retain(operation));
+        query.environment.execute({ operation }).subscribe({
+          complete: () => reply('done'),
+          error: () => { fetching.delete(key); reply('error'); },
+        });
+        reply('started');
+      } catch {
+        fetching.delete(key);
+        reply('error');
+      }
+    }
+
+    pageWindow.addEventListener('message', event => {
+      const request = event.data;
+      if (event.source !== pageWindow || event.origin !== pageWindow.location.origin || request?.type !== 'xplus:inline-fetch'
+        || !/^[a-z0-9_]{1,15}$/.test(request.profile ?? '') || !['posts', 'reposts'].includes(request.feed)
+        || (request.cursor != null && typeof request.cursor !== 'string')) return;
+      fetchPage(request);
+    });
 
     function findRuntime(profile, feed) {
       if (!/^[a-z0-9_]{1,15}$/.test(profile)) return null;
@@ -65,11 +148,21 @@
       const { xpaNativeEvent: event, xpaNativeProfile: profile } = slot.dataset;
       if (!/^\d+$/.test(event) || !/^[a-z0-9_]{1,15}$/.test(profile)) return null;
       const source = native.environment.getStore().getSource();
-      const id = ids.find(key => key.endsWith(':tweet-' + event + ':content')
-        && key.toLowerCase().includes('"screenname":"' + profile + '"'));
-      if (!id) return null;
-      const record = source.get(id);
-      const content = source.get(record?.content?.__ref);
+      const ofProfile = key => key.toLowerCase().includes('"screenname":"' + profile + '"');
+      let id = ids.find(key => key.endsWith(':tweet-' + event + ':content') && ofProfile(key));
+      let content, info;
+      if (id) {
+        const record = source.get(id);
+        content = source.get(record?.content?.__ref);
+        info = source.get(record?.client_event_info?.__ref);
+      } else {
+        // Thread posts live in a module: "...-tweet-<id>:item" with the TimelineTweet at ":item:content".
+        const inner = ids.find(key => key.endsWith('-tweet-' + event + ':item:content') && ofProfile(key));
+        if (!inner) return null;
+        id = inner.slice(0, -':content'.length);
+        content = source.get(inner);
+        info = source.get(id + ':client_event_info');
+      }
       if (content?.__typename !== 'TimelineTweet') return null;
       const seed = native.props.item;
       const rebase = value => {
@@ -83,10 +176,15 @@
       item.content.__id = content.__id;
       item.content.tweet.__id = content.__id;
       item.content.tweet.display_type = content.display_type;
-      const info = source.get(record?.client_event_info?.__ref);
       item.client_event_info = info && item.client_event_info ? { ...item.client_event_info, __id: info.__id,
         component: info.component, element: info.element } : null;
       return item;
+    }
+
+    function debug(event, slot, detail) {
+      // Kept small and in the page for diagnosing live rows: window.__xplusDebug.
+      const log = pageWindow.__xplusDebug ??= [];
+      if (log.length < 200) log.push({ event, row: slot?.parentElement?.dataset?.xpaRow, detail, at: Date.now() });
     }
 
     function poll() {
@@ -95,24 +193,35 @@
           mount.root?.unmount();
           mounts.delete(slot);
         } else if (mount.root !== null && (mount.error || Date.now() > mount.until && !mount.ready)) {
+          debug(mount.error ? 'render error' : 'never drawn', slot, mount.error);
           slot.parentElement.classList.remove('xpa-native-ready');
           slot.setAttribute('aria-hidden', 'true');
           mount.root?.unmount();
           mount.root = null;
           delete slot.dataset.xpaNativeMounting;
-        } else if (mount.root && !mount.ready && slot.querySelector('article [role="group"]')
-          && (!slot.hasAttribute('data-xpa-expects-avatar') || slot.querySelector('article img[src*="/profile_images/"], article img[src*="/default_profile_images/"]'))
-          && (!slot.hasAttribute('data-xpa-expects-media') || slot.querySelector('article img[src*="pbs.twimg.com/media/"], article img[src*="pbs.twimg.com/card_img/"]'))
-          && (slot.dataset.xpaNativeFeed !== 'reposts' || repostContext(slot.querySelector('article')))) {
-          mount.ready = true;
-          slot.parentElement.classList.add('xpa-native-ready');
-          slot.removeAttribute('aria-hidden');
+          slot.parentElement.classList.add('xpa-native-skip');
+        } else if (mount.root && !mount.ready && slot.querySelector('article [role="group"]')) {
+          mount.drawnAt ??= Date.now();
+          const article = slot.querySelector('article');
+          const complete = (!slot.hasAttribute('data-xpa-expects-avatar') || article.querySelector('img[src*="/profile_images/"], img[src*="/default_profile_images/"]'))
+            && (!slot.hasAttribute('data-xpa-expects-media') || article.querySelector('img[src*="pbs.twimg.com/media/"]'))
+            && (!slot.hasAttribute('data-xpa-expects-card') || renderedCardImage(article))
+            && (slot.dataset.xpaNativeFeed !== 'reposts' || repostContext(article));
+          if (complete || Date.now() - mount.drawnAt > 2500) {
+            if (!complete) debug('shown without every image/line', slot);
+            mount.ready = true;
+            slot.parentElement.classList.add('xpa-native-ready');
+            slot.removeAttribute('aria-hidden');
+          }
         }
       }
       const route = profileRoute(pageWindow.location.pathname);
       const key = route?.[1]?.toLowerCase();
       if (profile !== key) {
         runtimes.clear();
+        for (const hold of retained) hold?.dispose?.();
+        retained = [];
+        fetching.clear();
         profile = key;
       }
       if (!profile || !doc.getElementById('xpa-profile')) return;
@@ -123,36 +232,54 @@
         const runtime = findRuntime(profile, feed);
         if (runtime) runtimes.set(feed, runtime);
       }
-      const slots = [...doc.querySelectorAll('#xpa-profile [data-xpa-native-event]')].filter(slot => {
-        if (mounts.has(slot)) return false;
-        const bounds = slot.parentElement.getBoundingClientRect();
-        return bounds.bottom > -400 && bounds.top < pageWindow.innerHeight + 600;
-      });
+      if (feed && !queries.has(feed)) {
+        const query = findQuery(profile, feed);
+        if (query) {
+          queries.set(feed, query);
+          pageWindow.postMessage({ type: 'xplus:inline-query', feed }, pageWindow.location.origin);
+        }
+      }
+      // All shows rows strictly in order, so draw them in order from the first one not drawn yet,
+      // wherever it is on the page (after Back it can be far below the screen). Rows below a
+      // loading row are laid out at zero height, so several load at once; a cap keeps a long
+      // list from starting dozens of X renders together.
+      const slots = [...doc.querySelectorAll('#xpa-profile [data-xpa-native-event]')]
+        .filter(slot => !mounts.has(slot) && !slot.parentElement.classList.contains('xpa-native-skip')
+          && slot.parentElement.getClientRects().length);
       if (!slots.length) return;
+      let loading = [...mounts.values()].filter(mount => mount.root !== null && !mount.ready).length;
       const idsByFeed = new Map();
       for (const slot of slots) {
+        if (loading >= 12) break;
         const name = slot.dataset.xpaNativeFeed;
-        const available = runtimes.get(name);
+        const available = runtimes.get(name) ?? runtimes.get('posts') ?? runtimes.get('reposts');
         if (!available || slot.dataset.xpaNativeProfile !== profile) continue;
         if (!idsByFeed.has(name)) {
           const operation = name === 'reposts' ? 'UserRepostsTimeline' : 'UserOriginalsTimeline';
           idsByFeed.set(name, available.environment.getStore().getSource().getRecordIDs()
-            .filter(id => id.startsWith('client:urt:server:TimelineTimelineEntry:' + operation)));
+            .filter(id => id.startsWith('client:urt:server:TimelineTimelineEntry:' + operation)
+              || id.startsWith('client:urt:server:TimelineModuleItem:' + operation)));
         }
         const item = findItem(available, slot, idsByFeed.get(name));
-        if (!item) continue;
-        const mount = { until: Date.now() + 5000 };
+        if (!item) {
+          if (!slot.dataset.xpaNativeFirstTry) debug('no X record', slot);
+          slot.dataset.xpaNativeFirstTry ??= String(Date.now());
+          if (Date.now() - Number(slot.dataset.xpaNativeFirstTry) > 6000) slot.parentElement.classList.add('xpa-native-skip');
+          continue;
+        }
+        const mount = { until: Date.now() + 10000 };
+        loading++;
         mounts.set(slot, mount);
         slot.dataset.xpaNativeMounting = '1';
         imports ??= import(url).then(module => ({ react: module.ip(), dom: module.uf() }));
         imports.then(({ react, dom }) => {
           if (!slot.isConnected || mount.root === null) return;
-          mount.root = dom.createRoot(slot, { onUncaughtError: () => { mount.error = true; } });
+          mount.root = dom.createRoot(slot, { onUncaughtError: error => { mount.error = String(error?.message ?? error).slice(0, 200); } });
           let tree = react.createElement(available.component, { ...available.props, item });
           tree = react.createElement(react.Suspense, { fallback: null }, tree);
           for (const [context, value] of available.providers) tree = react.createElement(context, { value }, tree);
           mount.root.render(tree);
-        }).catch(() => { mount.error = true; });
+        }).catch(error => { mount.error = 'import: ' + String(error?.message ?? error).slice(0, 200); });
       }
     }
 
@@ -953,9 +1080,9 @@
   }
 
   function posts() {
-    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.closest('.xpa-fallback, .xpa-inline-loader') && !post.parentElement?.closest(POST)));
+    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.closest('.xpa-inline-loader') && !post.parentElement?.closest(POST)));
     for (const cell of document.querySelectorAll('[data-testid="cellInnerDiv"]')) {
-      if (!cell.closest('.xpa-fallback, .xpa-inline-loader') && !cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
+      if (!cell.closest('.xpa-inline-loader') && !cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
     }
     return visiblePosts;
   }
@@ -1672,16 +1799,9 @@
     const hash = '#xplus-all';
     const returnKey = 'xplus-all-return';
     const names = ['posts', 'reposts'];
-    const number = new Intl.NumberFormat(undefined, { notation: 'compact' });
     const renderedSources = new WeakMap();
     const rowItems = new WeakMap();
-    const icons = {
-      reply: 'M20 11.5a7.5 7.5 0 0 1-7.5 7.5H11l-5 3v-5a7.5 7.5 0 1 1 14-5.5Z',
-      repost: 'm3 8 4-4 4 4M7 4v11a3 3 0 0 0 3 3h2m9-2-4 4-4-4m4 4V9a3 3 0 0 0-3-3h-2',
-      like: 'M12 20 4.6 13a5 5 0 0 1 7.4-6.7 5 5 0 0 1 7.4 6.7Z',
-      views: 'M5 17v3m5-9v9m5-14v14m5-11v11',
-    };
-    let nav, tab, tabRoot, profile, view, dismissed, nativePosts, savedFeed, photoViewer;
+    let nav, tab, tabRoot, profile, view, dismissed, nativePosts, savedFeed, returningProfile, photoViewer;
 
     GM_addStyle(`
       [role="tablist"] .xpa-tab { position:relative; display:flex !important; justify-content:center; align-items:center;
@@ -1707,49 +1827,24 @@
         opacity:0 !important;
       }
       .xpa-native-hidden { display:none !important; }
-      .xpa-inline-loader { position:fixed !important; inset:0 auto auto 0 !important; width:min(100vw,600px) !important;
-        height:80vh !important; overflow-y:auto !important; overflow-anchor:none; opacity:0 !important;
+      .xpa-inline-loader { position:fixed !important; left:0 !important; right:auto !important; bottom:auto !important;
+        top:var(--xpa-loader-top, 100vh) !important; width:min(100vw,600px) !important; height:auto !important;
+        overflow:visible !important; overflow-anchor:none; opacity:0 !important;
         pointer-events:none !important; z-index:-1 !important; }
       .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
         opacity:0; pointer-events:none; border:0; z-index:-1; }
       .xpa-entries { list-style:none; margin:0; padding:0; width:100%; }
       .xpa-cloned { position:relative; width:100%; }
       .xpa-entries > li:has(> .xpa-native-mount) { position:relative; }
+      .xpa-awaiting-native:not(.xpa-native-ready) { height:0; }
+      .xpa-awaiting-native.xpa-native-skip { display:none; }
+      .xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip) ~ li { height:0 !important; padding:0 !important;
+        border:0 !important; overflow:hidden !important; opacity:0 !important; pointer-events:none !important; }
+      .xpa-native-status { display:none; padding:16px; text-align:center; }
+      .xpa-entries:has(.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)) + .xpa-native-status { display:block; }
       .xpa-native-mount[aria-hidden="true"] { position:absolute; inset:0 0 auto; opacity:0; pointer-events:none; }
       .xpa-native-ready { padding:0 !important; border:0 !important; }
       .xpa-native-ready > :not(.xpa-native-mount) { display:none !important; }
-      .xpa-item { padding:12px 16px; border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent); list-style:none;
-        font:15px/20px TwitterChirp, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-      .xpa-post { display:flex; align-items:flex-start; gap:10px; text-decoration:none; color:inherit; }
-      .xpa-post:focus-visible, .xpa-more:focus-visible, .xpa-tab:focus-visible { outline:2px solid #1d9bf0; outline-offset:3px; }
-      .xpa-avatar { display:grid; place-items:center; width:40px; height:40px; flex:none; border-radius:50%; object-fit:cover; }
-      span.xpa-avatar { background:color-mix(in srgb,currentColor 12%,transparent); font-weight:700; }
-      .xpa-avatar.xpa-square { border-radius:4px; }
-      .xpa-copy { flex:1; min-width:0; font-size:15px; line-height:20px; }
-      .xpa-meta { display:flex; flex-wrap:wrap; align-items:center; gap:4px; overflow-wrap:anywhere; }
-      .xpa-at, .xpa-counts, .xpa-repost, .xpa-time { color:var(--x-fg-secondary, #71767b); }
-      .xpa-repost { display:flex; align-items:center; gap:8px; font-size:13px; font-weight:700; margin:0 0 4px 26px; }
-      .xpa-repost svg { width:16px; height:16px; }
-      .xpa-text { margin:2px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
-      .xpa-content { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px 12px; }
-      .xpa-post { grid-column:1; }
-      .xpa-assets { grid-column:1 / -1; margin-left:50px; min-width:0; }
-      .xpa-assets.xpa-compact { grid-column:2; grid-row:1; margin:0; }
-      .xpa-media { display:block; width:100%; height:auto; max-height:500px; object-fit:contain; border-radius:10px; }
-      .xpa-compact .xpa-media { width:min(var(--xpa-media-size),28vw); aspect-ratio:1; object-fit:cover; }
-      .xpa-photos { display:grid; gap:4px; grid-template-columns:repeat(2,minmax(0,1fr)); }
-      .xpa-photos > :only-child { grid-column:1 / -1; }
-      .xpa-link-preview { display:block; color:inherit; text-decoration:none; overflow:hidden; border-radius:10px;
-        border:1px solid color-mix(in srgb,currentColor 16%,transparent); }
-      .xpa-link-title { display:block; padding:6px 10px; }
-      .xpa-quote { display:block; grid-column:1 / -1; margin-left:50px; padding:10px 12px; color:inherit;
-        text-decoration:none; border:1px solid color-mix(in srgb,currentColor 16%,transparent); border-radius:12px; }
-      .xpa-quote .xpa-avatar { width:20px; height:20px; }
-      .xpa-quote .xpa-media { margin-top:8px; max-height:270px; }
-      .xpa-counts { grid-column:1 / -1; margin:2px 0 0 50px; display:grid;
-        grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; font-size:13px; }
-      .xpa-count { display:flex; align-items:center; gap:4px; }
-      .xpa-count svg { width:19px; height:19px; flex:none; }
       .xpa-photo-viewer { position:fixed; inset:0; z-index:2147483647; display:grid; place-items:center;
         background:#000e; color:white; }
       .xpa-photo-viewer img { display:block; width:auto; height:auto; max-width:100vw; max-height:100vh; object-fit:contain; }
@@ -1769,22 +1864,6 @@
       if (className) node.className = className;
       if (text) node.textContent = text;
       return node;
-    }
-
-    function rowIcon(name) {
-      const ns = 'http://www.w3.org/2000/svg';
-      const svg = document.createElementNS(ns, 'svg');
-      svg.setAttribute('viewBox', '0 0 24 24');
-      svg.setAttribute('aria-hidden', 'true');
-      const line = document.createElementNS(ns, 'path');
-      line.setAttribute('d', icons[name]);
-      line.setAttribute('fill', 'none');
-      line.setAttribute('stroke', 'currentColor');
-      line.setAttribute('stroke-width', '1.7');
-      line.setAttribute('stroke-linecap', 'round');
-      line.setAttribute('stroke-linejoin', 'round');
-      svg.append(line);
-      return svg;
     }
 
     function photoSource(address, size) {
@@ -1819,131 +1898,13 @@
       }
     }
 
-    function avatar(item) {
-      const className = item.squareAvatar ? 'xpa-avatar xpa-square' : 'xpa-avatar';
-      const placeholder = element('span', className, (item.name || item.handle).trim().slice(0, 1).toUpperCase());
-      placeholder.setAttribute('aria-hidden', 'true');
-      const picture = image(item.avatar, className);
-      if (!picture) return placeholder;
-      picture.addEventListener('error', () => picture.replaceWith(placeholder), { once: true });
-      return picture;
-    }
-
-    function formatDate(ms) {
-      const date = new Date(ms);
-      const diff = Date.now() - ms;
-      let short;
-      if (diff >= 0 && diff < 60000) short = Math.max(1, Math.floor(diff / 1000)) + 's';
-      else if (diff >= 0 && diff < 3600000) short = Math.floor(diff / 60000) + 'm';
-      else if (diff >= 0 && diff < 86400000) short = Math.floor(diff / 3600000) + 'h';
-      else {
-        const sameYear = date.getFullYear() === new Date().getFullYear();
-        short = date.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
-      }
-      return {
-        short,
-        full: date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
-        iso: date.toISOString(),
-      };
-    }
-
-    function row(item, profileHandle) {
-      const node = element('li', 'xpa-item xpa-fallback');
-      if (item.feed === 'reposts') {
-        const repostedAt = formatDate(item.time);
-        const banner = element('div', 'xpa-repost');
-        banner.append(rowIcon('repost'), element('span', '', (item.repostedBy || '@' + profileHandle) + ' reposted'));
-        banner.title = 'Reposted ' + repostedAt.full;
-        node.append(banner);
-      }
-      const link = element('a', 'xpa-post');
-      link.href = '/' + item.handle + '/status/' + item.postId;
-      link.append(avatar(item));
-      const copy = element('div', 'xpa-copy');
-      const meta = element('div', 'xpa-meta');
-      const displayMs = Number.isSafeInteger(item.postTime) && item.postTime > 0 ? item.postTime : item.time;
-      const displayDate = formatDate(displayMs);
-      const time = element('time', 'xpa-time', '· ' + displayDate.short);
-      time.dateTime = displayDate.iso;
-      time.title = displayDate.full;
-      meta.append(element('strong', '', item.name || item.handle), element('span', 'xpa-at', '@' + item.handle), time);
-      copy.append(meta);
-      if (item.text) {
-        const cardUrl = item.card?.url;
-        const text = cardUrl ? item.text.replace(/\s+https:\/\/t\.co\/\w+$/, suffix => {
-          const shortUrl = suffix.trim();
-          return shortUrl === cardUrl || item.urls?.some(link => link.url === shortUrl && link.expanded === cardUrl) ? '' : suffix;
-        }) : item.text;
-        if (text) copy.append(element('p', 'xpa-text', text));
-      }
-      link.append(copy);
-      const content = element('div', 'xpa-content');
-      content.append(link);
-      const options = config(profileHandle.toLowerCase());
-      const photos = item.photos?.length ? item.photos : !item.card && item.media ? [{ url: item.media }] : [];
-      const assets = element('div', 'xpa-assets');
-      if (item.card) {
-        const compact = options.preview && item.card.image;
-        const preview = element('a', 'xpa-link-preview');
-        try {
-          const target = new URL(item.card.url);
-          if (/^https?:$/.test(target.protocol)) preview.href = target.href;
-        } catch {}
-        if (!preview.hasAttribute('href')) preview.href = link.href;
-        const description = item.card.title || item.card.domain || 'Linked article';
-        preview.title = description;
-        preview.setAttribute('aria-label', description);
-        const media = image(item.card.image, 'xpa-media');
-        if (media) preview.append(media);
-        if (!compact) preview.append(element('span', 'xpa-link-title', description));
-        if (compact) assets.classList.add('xpa-compact');
-        assets.append(preview);
-      } else if (photos.length) {
-        if (options.photo && photos.length === 1 && !photos[0].isVideo) assets.classList.add('xpa-compact');
-        assets.classList.add('xpa-photos');
-        photos.forEach(({ url, isVideo }, index) => {
-          const media = image(photoSource(url, 'large') ?? url, 'xpa-media');
-          if (!media) return;
-          const destination = element('a');
-          destination.href = isVideo ? link.href : link.href + '/photo/' + (index + 1);
-          destination.setAttribute('aria-label', isVideo ? 'Open video post' : 'Open image ' + (index + 1));
-          destination.append(media);
-          assets.append(destination);
-        });
-      }
-      if (assets.childElementCount) {
-        assets.style.setProperty('--xpa-media-size', (Number(options.size) || 96) + 'px');
-        content.append(assets);
-      }
-      const quote = item.quote;
-      if (quote && /^[A-Za-z0-9_]{1,15}$/.test(quote.handle) && /^\d+$/.test(quote.postId)) {
-        const quotedPost = element('a', 'xpa-quote');
-        quotedPost.href = '/' + quote.handle + '/status/' + quote.postId;
-        const header = element('div', 'xpa-meta');
-        header.append(avatar(quote), element('strong', '', quote.name || quote.handle), element('span', 'xpa-at', '@' + quote.handle));
-        quotedPost.append(header);
-        if (quote.text) quotedPost.append(element('p', 'xpa-text', quote.text));
-        const media = image(photoSource(quote.media, 'large') ?? quote.media, 'xpa-media');
-        if (media) quotedPost.append(media);
-        content.append(quotedPost);
-      }
-      const footer = element('div', 'xpa-counts');
-      for (const [index, [kind, label]] of [['reply', 'Replies'], ['repost', 'Reposts'], ['like', 'Likes'], ['views', 'Views']].entries()) {
-        const count = item.counts?.[index];
-        const metric = element('span', 'xpa-count');
-        metric.title = Number.isFinite(count) ? label + ' ' + count.toLocaleString() : label;
-        metric.append(rowIcon(kind));
-        if (count > 0) metric.append(element('span', '', number.format(count)));
-        footer.append(metric);
-      }
-      content.append(footer);
-      node.append(content);
-      return node;
-    }
-
     function cloneNativePost(li, item, profileKey) {
       const imported = document.importNode(li, true);
-      imported.removeAttribute('style');
+      for (const property of ['position', 'top', 'right', 'bottom', 'left', 'inset', 'translate', 'transform']) {
+        imported.style.removeProperty(property);
+      }
+      if (!imported.style.length) imported.removeAttribute('style');
+      imported.removeAttribute('id');
       let clone = imported;
       if (imported.tagName !== 'LI') {
         clone = element('li', 'xpa-cloned');
@@ -1954,10 +1915,9 @@
       clone.dataset.xpaHref = '/' + item.handle + '/status/' + item.postId;
       clone.dataset.xpaProfile = profileKey;
       if (item.feed === 'reposts') {
-        clone.dataset.xpaRepostedAt = formatDate(item.time).full;
+        clone.dataset.xpaRepostedAt = new Date(item.time).toLocaleString();
       }
       for (const el of clone.querySelectorAll('script, noscript')) el.remove();
-      for (const el of [clone, ...clone.querySelectorAll('[id]')]) el.removeAttribute('id');
       for (const img of clone.querySelectorAll('img')) {
         if (img.style.opacity === '0') img.style.opacity = '';
         img.classList.remove('opacity-0');
@@ -1965,10 +1925,7 @@
         if (!article || img.closest(QUOTE)) continue;
         const source = img.getAttribute('src');
         if (/\/profile_images\//.test(source ?? '') || img.closest('[data-testid^="UserAvatar-Container"]')) {
-          if (item.avatar && !/\/profile_images\/|\/default_profile_images\//.test(source ?? '')) {
-            const picture = image(item.avatar);
-            if (picture) img.src = picture.src;
-          }
+          continue;
         } else if (photoFor(img, article).link || img.closest('[data-testid="tweetPhoto"]')) {
           const full = photoSource(source, 'large');
           if (full) {
@@ -2011,17 +1968,19 @@
           if (!match) continue;
           const postId = match[1];
           const media = nativeMedia(li);
-          const hasAvatar = !!article.querySelector('img[src*="/profile_images/"], img[src*="/default_profile_images/"]');
           const hasActions = !!article.querySelector('[role="group"] [data-testid="reply"], [role="group"] button');
-          const complete = hasAvatar && hasActions && (feedName !== 'reposts' || !!repostContext(article));
+          const complete = hasActions && (feedName !== 'reposts' || !!repostContext(article));
+          const avatar = !!article.querySelector('img[src*="/profile_images/"], img[src*="/default_profile_images/"]');
+          const card = !!renderedCardImage(article);
           const cached = feed.domCache.get(postId);
-          if (cached && Number(complete) * 10 + media <= Number(cached.complete) * 10 + cached.media) continue;
+          const score = Number(complete) * 30 + Number(avatar) * 10 + Number(card) * 5 + media;
+          if (cached && score <= cached.score) continue;
           const snapshot = li.cloneNode(true);
           const snapshotImages = snapshot.querySelectorAll('img');
           for (const [index, img] of [...li.querySelectorAll('img')].entries()) {
             if (img.currentSrc) snapshotImages[index].setAttribute('src', img.currentSrc);
           }
-          feed.domCache.set(postId, { node: snapshot, media, complete });
+          feed.domCache.set(postId, { node: snapshot, media, complete, avatar, card, score });
           if (feed.domCache.size > 400) feed.domCache.delete(feed.domCache.keys().next().value);
           changed = true;
         }
@@ -2198,6 +2157,7 @@
     function unmaskInlineTimeline(current) {
       if (!current.inline) return;
       current.timeline.classList.remove('xpa-inline-loader');
+      current.timeline.style.removeProperty('--xpa-loader-top');
       if (current.nativeAriaHidden === null) current.timeline.removeAttribute('aria-hidden');
       else current.timeline.setAttribute('aria-hidden', current.nativeAriaHidden);
       current.timeline.inert = current.nativeInert;
@@ -2224,6 +2184,9 @@
     function advanceNativeList(top, height, viewport, waiting, resweep) {
       const bottom = Math.max(0, height - viewport);
       if (bottom <= 4 || viewport <= 0) return top;
+      // Waiting for a page: show X the list end at once. Sweeping a long list row by row took
+      // longer than the page timeout, and live rendering no longer needs every row drawn here.
+      if (waiting) return bottom;
       // Leave an overlap so the virtualizer mounts the rows between pagination points.
       if (top < bottom - 4) return Math.min(bottom, top + Math.max(1, Math.floor(viewport / 2)));
       if (resweep) return 0;
@@ -2231,21 +2194,36 @@
     }
 
     function missingNativeRow(current, name) {
-      const cache = current.feeds[name].domCache;
-      return current.visible.some(([, item]) => item.feed === name && !cache.has(item.postId));
+      return current.visible.some(([key, item]) => item.feed === name
+        && current.cards.get(key)?.matches('.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)'));
+    }
+
+    function placeInlineTimeline(timeline, offset) {
+      // The list row at `offset` sits at the top of the screen; X's window-based virtualizer then
+      // renders that part, and fetches the next page once the list end reaches the screen bottom.
+      const top = Math.round(-offset) + 'px';
+      if (timeline.style.getPropertyValue('--xpa-loader-top') === top) return;
+      timeline.style.setProperty('--xpa-loader-top', top);
+      pageWindow.dispatchEvent(new pageWindow.Event('scroll'));
     }
 
     function scrollInlineTimeline(current, name, timeline, waiting) {
       const feed = current.feeds[name];
-      const height = timeline.scrollHeight;
-      const viewport = timeline.clientHeight;
-      const top = timeline.scrollTop;
-      if (feed.inlineSweep?.timeline !== timeline) feed.inlineSweep = { timeline, height: null };
+      const height = timeline.getBoundingClientRect().height;
+      const viewport = innerHeight;
+      if (feed.inlineSweep?.timeline !== timeline) {
+        feed.inlineSweep = { timeline, height: null };
+        feed.inlineOffset = 0;
+      }
+      const top = feed.inlineOffset ?? 0;
       const resweep = !waiting && top >= height - viewport - 4 && feed.inlineSweep.height !== height
         && missingNativeRow(current, name) && height - viewport > 4 && viewport > 0;
       if (resweep) feed.inlineSweep.height = height;
       const next = advanceNativeList(top, height, viewport, waiting, resweep);
-      if (next !== top) timeline.scrollTop = next;
+      feed.inlineOffset = next;
+      placeInlineTimeline(timeline, next);
+      if (waiting && next === top) pageWindow.dispatchEvent(new pageWindow.Event('scroll'));
+      return next !== top;
     }
 
     function tickInline(current) {
@@ -2260,6 +2238,7 @@
       if (!native?.timeline?.isConnected || native.key !== current.key) return;
       maskInlineTimeline(current, native.timeline);
       const name = nativeFeedName();
+      if (name) placeInlineTimeline(native.timeline, current.feeds[name]?.inlineOffset ?? 0);
       if (current.switching) {
         const { previous, at, y } = current.switching;
         if (native.timeline === previous && Date.now() - at < 900) return;
@@ -2270,14 +2249,33 @@
         render(current);
         onNavigate?.();
       }
-      if (!needs.length) {
-        if (name && missingNativeRow(current, name)) scrollInlineTimeline(current, name, native.timeline, false);
-        return;
-      }
       pageWindow.postMessage({ type: 'xplus:read-inline', profile: current.key, session: current.inline }, location.origin);
-      const [next, feed] = needs.find(([kind]) => kind === name) ?? needs[0];
+      // Pages come from X's own data layer once X Plus has seen that feed's list; only a feed whose
+      // list X hasn't shown yet in this tab falls back to showing X its list.
+      for (const [kind, feed] of needs) {
+        if (feed.noQuery || (!feed.ready && kind === name) || feed.retryAt > Date.now()) continue;
+        const cursor = feed.ready ? feed.bottom : null;
+        if (feed.requested === (cursor ?? '')) {
+          // No answer from X Plus's page side: use the fallback for this feed.
+          if (!feed.acked && Date.now() - feed.requestedAt > 1500) feed.noQuery = true;
+          continue;
+        }
+        feed.requested = cursor ?? '';
+        feed.requestedAt = Date.now();
+        feed.acked = false;
+        pageWindow.postMessage({ type: 'xplus:inline-fetch', session: current.inline, profile: current.key, feed: kind, cursor },
+          location.origin);
+      }
+      if (needs.every(([, feed]) => !feed.noQuery)) return;
+      const pendingRows = Object.entries(current.feeds).filter(([kind, feed]) => feed.sweptThrough !== feed.oldest && missingNativeRow(current, kind));
+      const fallback = needs.filter(([, feed]) => feed.noQuery);
+      const target = fallback.find(([kind]) => kind === name) ?? fallback[0] ?? pendingRows.find(([kind]) => kind === name) ?? pendingRows[0];
+      if (!target) return;
+      const [next, feed] = target;
       if (next === name) {
-        if (feed.ready) scrollInlineTimeline(current, name, native.timeline, true);
+        if (feed.ready && !scrollInlineTimeline(current, name, native.timeline, feed.waiting) && !feed.waiting) {
+          feed.sweptThrough = feed.oldest;
+        }
         return;
       }
       const state = history.state;
@@ -2293,7 +2291,7 @@
       history[replace ? 'replaceState' : 'pushState'](history.state, '', url);
     }
 
-    function savePosition(current) {
+    function savePosition(current, markHistory = true) {
       if (!current.visible.length) return;
       const returnId = crypto.randomUUID();
       const anchor = [...current.entries.children].find(card => card.getBoundingClientRect().bottom > 0);
@@ -2304,19 +2302,44 @@
         anchor: anchor?.dataset.xpaRow, offset: anchor?.getBoundingClientRect().top,
         rows: current.visible,
       };
-      history.replaceState({ ...history.state, xpaReturn: returnId }, '', url);
+      if (markHistory) history.replaceState({ ...history.state, xpaReturn: returnId }, '', url);
       savedFeed = snapshot;
       try { sessionStorage.setItem(returnKey, JSON.stringify(snapshot)); } catch {}
     }
 
-    function takePosition(current) {
-      if (location.hash !== hash) return null;
+    function peekPosition() {
       let snapshot = savedFeed;
       try { snapshot ??= JSON.parse(sessionStorage.getItem(returnKey)); } catch {}
-      if (!snapshot || snapshot.profile !== current.key || snapshot.id !== history.state?.xpaReturn) return null;
+      return snapshot;
+    }
+
+    function takePosition(current) {
+      const snapshot = peekPosition();
+      const returning = returningProfile === current.key || pageWindow.performance.getEntriesByType?.('navigation')[0]?.type === 'back_forward';
+      if (snapshot?.profile !== current.key || (!returning && snapshot.id !== history.state?.xpaReturn)) return null;
+      returningProfile = null;
       savedFeed = null;
       try { sessionStorage.removeItem(returnKey); } catch {}
       return snapshot;
+    }
+
+    function restorePosition(current) {
+      const restore = current.restore;
+      if (!restore || view !== current) return;
+      const { snapshot } = restore;
+      const anchor = current.cards.get(snapshot.anchor);
+      const rect = anchor?.getClientRects().length && anchor.getBoundingClientRect();
+      const usable = rect && rect.height > 0 && Number.isFinite(snapshot.offset);
+      if (Date.now() > (restore.settledAt ? restore.settledAt + 1400 : restore.until)) {
+        current.restore = null;
+        return;
+      }
+      const top = Math.max(0, usable ? scrollY + rect.top - snapshot.offset : snapshot.y);
+      if (Number.isFinite(top) && Math.abs(scrollY - top) > 1) window.scrollTo(0, top);
+      // Settled only once the row is back in place: rows below it may still be drawing, and until
+      // they are the page can be too short to scroll that far.
+      if (usable && Math.abs(scrollY - top) <= 1) restore.settledAt ??= Date.now();
+      else restore.settledAt = undefined;
     }
 
     function clearPhotoViewer() {
@@ -2394,6 +2417,7 @@
 
     function dismiss() {
       dismissed = profile?.key;
+      returningProfile = null;
       if (location.hash === hash) moveHash('', true);
       closeView();
     }
@@ -2459,11 +2483,19 @@
       const resyncFromFrame = !page.fromSsr && isInitial && feed.fromSsr;
       // The first pagination request from the active page can carry a different cursor
       // from a first page read out of Relay's cache. Later pages must still chain normally.
-      const firstInlinePage = current.inline && page.nativeSession === current.inline
-        && page.cursor && feed.ready && feed.waiting && !feed.inlineAdvanced && nativeFeedName() === feedName;
+      const activeNativeFeed = current.inline && nativeFeedName() === feedName;
+      if (activeNativeFeed && isInitial && feed.ready && !feed.fromSsr && !page.fromSsr
+        && page.bottom && page.bottom !== feed.initialBottom) {
+        feed.initialBottom = page.bottom;
+        feed.alternateBottom = page.bottom;
+      }
+      if (isInitial && !feed.ready) feed.initialBottom = page.bottom;
+      const alternatePage = activeNativeFeed && page.cursor && page.cursor === feed.alternateBottom && page.cursor !== feed.bottom;
+      const firstInlinePage = activeNativeFeed && page.nativeSession === current.inline
+        && page.cursor && feed.ready && feed.waiting && !feed.inlineAdvanced;
       if (!resyncFromFrame) {
         if (feed.done) return;
-        if (!firstInlinePage && page.knownCursor && (page.cursor ?? null) !== (feed.bottom ?? null)) {
+        if (!firstInlinePage && !alternatePage && page.knownCursor && (page.cursor ?? null) !== (feed.bottom ?? null)) {
           const key = page.cursor ?? '__initial__';
           if (!page.fromSsr && page.cursor && !feed.seenCursors.has(key)) {
             feed.pending.set(page.cursor, page);
@@ -2487,6 +2519,11 @@
       }
       const previousBottom = feed.bottom;
       const hadOldest = Number.isSafeInteger(page.oldest);
+      if (alternatePage) {
+        feed.alternateBottom = typeof page.bottom === 'string' && page.bottom !== page.cursor ? page.bottom : null;
+        if (!hadOldest || page.oldest >= feed.oldest) return;
+        feed.alternateBottom = null;
+      }
       feed.oldest = hadOldest ? Math.min(feed.oldest, page.oldest) : feed.oldest;
       feed.bottom = typeof page.bottom === 'string' && page.bottom ? page.bottom : null;
       if (page.fromSsr) feed.fromSsr = true;
@@ -2517,6 +2554,9 @@
 
     function tick(current) {
       if (view !== current || current.failed) return;
+      restorePosition(current);
+      // The footer can stay in view without a scroll once drawn rows catch up.
+      if (!Object.values(current.feeds).some(feed => feed.waiting) && shouldLoadMore(current)) loadMore(current);
       if (current.inline) {
         tickInline(current);
         return;
@@ -2592,7 +2632,13 @@
 
     function shouldLoadMore(current) {
       if (view !== current || current.failed || current.footer.hidden) return false;
-      return current.footer.getBoundingClientRect().top < innerHeight + 350;
+      // Rows still being drawn by X take no height, which keeps the footer in view: wait for
+      // them rather than fetching page after page nobody has seen yet.
+      if (current.entries.querySelectorAll('.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)').length > 10) {
+        return false;
+      }
+      // Start the next page a couple of screens early: X takes a second or two to answer and draw it.
+      return current.footer.getBoundingClientRect().top < innerHeight * 3 + 350;
     }
 
     function open(current, inline = Boolean(nativeTimelineBundle(pageWindow))) {
@@ -2612,10 +2658,11 @@
       const footer = element('div', 'xpa-status');
       const status = element('span');
       status.setAttribute('role', 'status');
+      const nativeStatus = element('div', 'xpa-native-status', 'Loading rows from X…');
       const more = element('button', 'xpa-more');
       more.type = 'button';
       footer.append(status, more);
-      panel.append(entries, footer);
+      panel.append(entries, nativeStatus, footer);
       current.timeline.before(panel);
       current.timeline.classList.add('xpa-native-hidden');
 
@@ -2644,6 +2691,7 @@
       if (snapshot) {
         active.rows = new Map(snapshot.rows);
         active.restoredBoundary = snapshot.rows.at(-1)[1].time - 1;
+        active.restore = { snapshot, until: Date.now() + 30000 };
       }
       view = active;
       if (inline) {
@@ -2685,21 +2733,13 @@
       window.addEventListener('scroll', onScroll, { passive: true });
       if (typeof IntersectionObserver === 'function') {
         active.observer = new IntersectionObserver(list => {
-          if (list.some(entry => entry.isIntersecting)) loadMore(active);
+          if (list.some(entry => entry.isIntersecting) && shouldLoadMore(active)) loadMore(active);
         }, { rootMargin: '350px 0px' });
         active.observer.observe(footer);
       }
       selection(true);
       render(active);
-      if (snapshot) {
-        requestAnimationFrame(() => {
-          if (view !== active) return;
-          const anchor = active.cards.get(snapshot.anchor);
-          const y = anchor && Number.isFinite(snapshot.offset)
-            ? scrollY + anchor.getBoundingClientRect().top - snapshot.offset : snapshot.y;
-          window.scrollTo(0, Math.max(0, y));
-        });
-      }
+      if (snapshot) requestAnimationFrame(() => restorePosition(active));
       syncPhotoViewer();
     }
 
@@ -2713,6 +2753,18 @@
       next.deadline = Date.now() + 18000;
       render(current);
       tick(current);
+    }
+
+    function nativeSlot(item, profileKey) {
+      const slot = element('div', 'xpa-native-mount');
+      slot.dataset.xpaNativeEvent = item.eventId;
+      slot.dataset.xpaNativeProfile = profileKey;
+      slot.dataset.xpaNativeFeed = item.feed;
+      if (item.avatar) slot.dataset.xpaExpectsAvatar = '';
+      if (item.photos?.some(photo => !photo.isVideo)) slot.dataset.xpaExpectsMedia = '';
+      if (item.card?.image) slot.dataset.xpaExpectsCard = '';
+      slot.setAttribute('aria-hidden', 'true');
+      return slot;
     }
 
     function render(current) {
@@ -2731,32 +2783,29 @@
         let cursor = current.entries.firstElementChild;
         for (const [key, item] of ordered) {
           const cached = current.feeds[item.feed]?.domCache?.get(item.postId);
-          const expectedMedia = item.photos?.length || Number(!!item.card?.image);
-          const cachedNative = cached?.complete && cached.media >= expectedMedia ? cached.node : null;
+          const expectedMedia = item.photos?.length ?? 0;
+          const cachedNative = cached?.complete && cached.media >= expectedMedia
+            && (!item.avatar || cached.avatar) && (!item.card?.image || cached.card) ? cached.node : null;
           let card = current.cards.get(key);
           if (!card || (cachedNative && renderedSources.get(card) !== cachedNative
             && !card.classList.contains('xpa-native-ready') && !card.querySelector('[data-xpa-native-mounting]'))) {
-            const nextCard = cachedNative ? cloneNativePost(cachedNative, item, current.key) : row(item, current.handle);
+            const nextCard = cachedNative ? cloneNativePost(cachedNative, item, current.key) : element('li', 'xpa-awaiting-native');
             nextCard.dataset.xpaRow = key;
             nextCard.dataset.xpaProfile = current.key;
+            nextCard.dataset.xpaHref = '/' + item.handle + '/status/' + item.postId;
+            if (item.feed === 'reposts') nextCard.dataset.xpaRepost = '';
             rowItems.set(nextCard, item);
             if (cachedNative) renderedSources.set(nextCard, cachedNative);
-            if (canMountNative) {
-              const slot = element('div', 'xpa-native-mount');
-              slot.dataset.xpaNativeEvent = item.eventId;
-              slot.dataset.xpaNativeProfile = current.key;
-              slot.dataset.xpaNativeFeed = item.feed;
-              if (item.avatar) slot.dataset.xpaExpectsAvatar = '';
-              if (item.photos?.some(photo => !photo.isVideo) || item.card?.image) slot.dataset.xpaExpectsMedia = '';
-              slot.setAttribute('aria-hidden', 'true');
-              nextCard.append(slot);
-            }
+            if (canMountNative) nextCard.append(nativeSlot(item, current.key));
             if (card) {
               if (cursor === card) cursor = card.nextElementSibling;
               card.remove();
             }
             card = nextCard;
             current.cards.set(key, card);
+          }
+          if (canMountNative && card.classList.contains('xpa-awaiting-native') && !card.querySelector('.xpa-native-mount')) {
+            card.append(nativeSlot(item, current.key));
           }
           if (card !== cursor) current.entries.insertBefore(card, cursor);
           cursor = card.nextElementSibling;
@@ -2794,6 +2843,7 @@
         if (Array.isArray(page.ops)) feed.seenOps = page.ops;
       } else if (page?.type === 'xplus:profile-page') {
         feed.readerInit = true;
+        harvestDom(current, name);
         consumePage(current, name, page);
       }
     }
@@ -2803,9 +2853,23 @@
       const page = event.data;
       if (!current || event.origin !== location.origin || !names.includes(page?.feed)) return;
       if (current.inline) {
-        if (!current.failed && (event.source === window || event.source === pageWindow) && page.type === 'xplus:inline-page'
+        const fromPage = event.source === window || event.source === pageWindow;
+        if (fromPage && page.type === 'xplus:inline-query') {
+          current.feeds[page.feed].noQuery = false;
+          current.feeds[page.feed].requested = undefined;
+        } else if (fromPage && page.type === 'xplus:inline-fetch-status' && page.session === current.inline
+          && page.profile === current.key) {
+          const feed = current.feeds[page.feed];
+          if (page.status === 'no-query') feed.noQuery = true;
+          if (page.status === 'started') feed.acked = true;
+          if (page.status === 'error') feed.retryAt = Date.now() + 3000;
+          if ((page.status === 'no-query' || page.status === 'error') && feed.requested === (page.cursor ?? '')) {
+            feed.requested = undefined;
+          }
+        } else if (!current.failed && fromPage && page.type === 'xplus:inline-page'
           && page.session === current.inline && page.profile === current.key) {
           current.feeds[page.feed].readerInit = true;
+          if (nativeFeedName() === page.feed) harvestDom(current, page.feed, getProfile()?.timeline);
           consumePage(current, page.feed, page);
         }
         return;
@@ -2819,6 +2883,10 @@
       if (clicked && clicked !== tab && nav?.contains(clicked)) dismiss();
     }, true);
 
+    for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+      window.addEventListener(type, () => { if (view) view.restore = null; }, { passive: true });
+    }
+
     if (typeof onNavigate === 'function') {
       window.addEventListener('hashchange', onNavigate);
       window.addEventListener('popstate', event => {
@@ -2829,11 +2897,16 @@
           event.stopImmediatePropagation();
           return;
         }
+        if (event.isTrusted && !view && savedFeed) returningProfile = profileRoute(location.pathname)?.[1]?.toLowerCase();
         onNavigate();
       }, true);
       window.addEventListener('pageshow', onNavigate);
     }
-    window.addEventListener('pagehide', closeView);
+    window.addEventListener('pagehide', event => {
+      if (event.persisted) return;
+      if (view && !savedFeed && location.hash === hash) savePosition(view);
+      closeView();
+    });
 
     return {
       sync(openByDefault) {
@@ -2841,6 +2914,7 @@
         if (!current && view?.inline && location.hash === hash
           && profileRoute(location.pathname)?.[1]?.toLowerCase() === view.key) return;
         if (!current || profile?.key !== current.key) {
+          if (view && !savedFeed && /\/status\/\d+/.test(location.pathname)) savePosition(view, false);
           closeView();
           tabRoot?.remove();
           nav = tab = tabRoot = null;
@@ -2909,6 +2983,9 @@
           current.first.before(tabRoot);
         }
 
+        const backToAll = returningProfile === current.key && savedFeed?.profile === current.key
+          || (!view && pageWindow.performance.getEntriesByType?.('navigation')[0]?.type === 'back_forward' && peekPosition()?.profile === current.key);
+        if (backToAll && location.hash !== hash) moveHash(hash, true);
         const active = location.hash === hash || (openByDefault && !current.subtab && dismissed !== current.key);
         if (view?.inline && active) {
           if (current.timeline?.isConnected) maskInlineTimeline(view, current.timeline);
@@ -2960,7 +3037,7 @@
   new MutationObserver(records => {
     if (records.some(record => {
       const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
-      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-mirror, .xcm-thumbs, .xpa-tab, .xpa-status, .xpa-fallback');
+      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-mirror, .xcm-thumbs, .xpa-tab, .xpa-status');
     })) schedule();
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
