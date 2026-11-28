@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.8
+// @version      4.0.9
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -251,6 +251,195 @@
     return pages;
   }
 
+  function unpack(result) {
+    return result?.tweet ?? result;
+  }
+
+  function verifiedKind(author) {
+    const type = author?.verification?.verified_type ?? author?.legacy?.verified_type;
+    if (type === 'Business') return 'business';
+    if (type === 'Government') return 'government';
+    if (author?.verification?.is_blue_verified || author?.is_blue_verified) return 'blue';
+    return null;
+  }
+
+  function extractCard(original) {
+    const values = original?.card?.legacy?.binding_values;
+    if (!Array.isArray(values)) return null;
+    const str = key => {
+      const val = values.find(entry => entry?.key === key)?.value?.string_value;
+      return typeof val === 'string' && val.trim() ? val.trim() : '';
+    };
+    let image;
+    for (const key of ['photo_image_full_size_large', 'summary_photo_image_large', 'thumbnail_image_large', 'summary_photo_image', 'thumbnail_image', 'photo_image_full_size', 'player_image']) {
+      const match = values.find(entry => entry?.key === key && typeof entry?.value?.image_value?.url === 'string');
+      if (match) { image = match.value.image_value.url; break; }
+    }
+    const url = str('card_url') || original?.card?.legacy?.url || '';
+    const title = str('title');
+    let domain = str('vanity_url') || str('domain');
+    if (!domain && /^https?:\/\//i.test(url)) {
+      try {
+        const host = new URL(url).hostname.replace(/^www\./i, '');
+        if (host !== 't.co') domain = host;
+      } catch {}
+    }
+    if (!image && !title) return null;
+    return { url, title, domain, image };
+  }
+
+  function extractPhotos(original) {
+    const photos = [];
+    for (const item of original.media_entities2 ?? []) {
+      const url = item?.media_info?.original_img_url ?? item?.media_info?.preview_image?.url ?? item?.media_url_https;
+      if (typeof url === 'string') {
+        photos.push({ url, isVideo: /video|gif/i.test(item?.media_info?.__typename ?? item?.type ?? '') });
+      }
+    }
+    if (!photos.length) {
+      for (const item of original.legacy?.extended_entities?.media ?? []) {
+        if (typeof item?.media_url_https === 'string') {
+          photos.push({ url: item.media_url_https, isVideo: item.type === 'video' || item.type === 'animated_gif' });
+        }
+      }
+    }
+    return photos.slice(0, 4);
+  }
+
+  function extractQuote(original) {
+    const quoted = unpack((original.quoted_tweet_results ?? original.quoted_status_result)?.result);
+    if (!quoted) return null;
+    const author = quoted.core?.user_results?.result;
+    const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
+    const postId = quoted.rest_id ?? quoted.legacy?.id_str;
+    if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return null;
+    const time = Number(quoted.details?.created_at_ms ?? Date.parse(quoted.legacy?.created_at));
+    const qPhotos = extractPhotos(quoted);
+    return {
+      postId, handle,
+      name: author?.core?.name ?? author?.legacy?.name ?? handle,
+      avatar: author?.avatar?.image_url ?? author?.legacy?.profile_image_url_https,
+      squareAvatar: author?.profile_image_shape === 'Square',
+      verified: verifiedKind(author),
+      time: Number.isSafeInteger(time) && time > 0 ? time : null,
+      text: quoted.note_tweet?.note_tweet_results?.result?.text ?? quoted.details?.full_text ?? quoted.legacy?.full_text ?? '',
+      media: qPhotos[0]?.url,
+    };
+  }
+
+  function tweetItemData(entryId, itemContent, feed) {
+    if (/^promoted-/i.test(entryId) || itemContent?.promotedMetadata || itemContent?.promoted_metadata) return null;
+    const result = unpack(itemContent?.tweet_results?.result);
+    if (!result) return null;
+    const time = Number(result.details?.created_at_ms ?? Date.parse(result.legacy?.created_at));
+    const eventId = result.rest_id ?? result.legacy?.id_str ?? entryId.match(/^tweet-(\d+)$/)?.[1];
+    const rtResult = result.legacy?.retweeted_status_results?.result
+      ?? result.legacy?.retweeted_status_result?.result
+      ?? result.retweeted_status_results?.result
+      ?? result.retweeted_status_result?.result;
+    const validId = typeof eventId === 'string' && /^\d+$/.test(eventId);
+    // Even an unavailable original can extend the scanned time range.
+    if (!validId || !Number.isSafeInteger(time) || time <= 0) return null;
+    // On classic X, if UserTweets ever includes a retweet, let the reposts feed own it.
+    if (feed === 'posts' && rtResult) return { time };
+    const original = feed === 'reposts' ? unpack(rtResult) : result;
+    const author = original?.core?.user_results?.result;
+    const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
+    const name = author?.core?.name ?? author?.legacy?.name;
+    const postId = original?.rest_id ?? original?.legacy?.id_str;
+    if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return { time };
+    const postTimeRaw = Number(original.details?.created_at_ms ?? Date.parse(original.legacy?.created_at));
+    const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
+    const photos = extractPhotos(original);
+    const card = photos.length ? null : extractCard(original);
+    const media = photos[0]?.url ?? card?.image;
+    const noteText = original.note_tweet?.note_tweet_results?.result?.text;
+    const urls = (original.url_entities ?? original.legacy?.entities?.urls ?? [])
+      .filter(u => typeof u?.url === 'string')
+      .map(u => ({ url: u.url, display: u.display_url || u.expanded_url || u.url, expanded: u.expanded_url || u.url }));
+    const counts = original.counts ?? original.legacy ?? {};
+    const viewsRaw = Number(original.views?.count);
+    return {
+      eventId, time, postTime, postId, handle, name: name ?? handle,
+      avatar: author.avatar?.image_url ?? author.legacy?.profile_image_url_https,
+      squareAvatar: author?.profile_image_shape === 'Square',
+      verified: verifiedKind(author),
+      text: noteText ?? original.details?.full_text ?? original.legacy?.full_text ?? '',
+      displayRange: noteText ? null : (original.details?.display_text_range ?? original.legacy?.display_text_range ?? null),
+      urls, photos, card, quote: extractQuote(original), media,
+      counts: [counts.reply_count, counts.retweet_count, counts.favorite_count, Number.isFinite(viewsRaw) ? viewsRaw : null],
+    };
+  }
+
+  function entryItems(entry, feed) {
+    const entryId = entry.entry_id ?? entry.entryId ?? '';
+    const direct = entry.content?.content ?? entry.content?.itemContent;
+    if (direct) {
+      const item = tweetItemData(entryId, direct, feed);
+      return item ? [item] : [];
+    }
+    if (Array.isArray(entry.content?.items)) {
+      const out = [];
+      for (const sub of entry.content.items) {
+        const subId = sub?.entryId ?? sub?.entry_id ?? entryId;
+        const item = tweetItemData(subId, sub?.item?.itemContent ?? sub?.item?.content, feed);
+        if (item) out.push(item);
+      }
+      return out;
+    }
+    return [];
+  }
+
+  function findInstructions(payload, feed) {
+    const timelineKey = feed === 'posts' ? 'profile_user_originals_timeline' : 'profile_user_reposts_timeline';
+    const data = payload?.data;
+    if (!data || typeof data !== 'object') return null;
+    const direct = data.user_result_by_screen_name?.result?.[timelineKey]?.timeline?.instructions
+      ?? data.user?.result?.[timelineKey]?.timeline?.instructions
+      ?? data.user?.result?.timeline_v2?.timeline?.instructions
+      ?? data.user?.result?.timeline?.timeline?.instructions;
+    if (Array.isArray(direct)) return direct;
+    const stack = [data.user_result_by_screen_name?.result, data.user?.result, data];
+    const visited = new Set();
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object' || visited.has(node)) continue;
+      visited.add(node);
+      if (Array.isArray(node.instructions) && node.instructions.some(i =>
+        /Timeline(?:AddEntries|ReplaceEntry|TerminateTimeline|ClearCache)/i.test(i?.__typename ?? i?.type ?? ''))) {
+        return node.instructions;
+      }
+      for (const val of Object.values(node)) {
+        if (val && typeof val === 'object' && !Array.isArray(val)) stack.push(val);
+      }
+    }
+    return null;
+  }
+
+  function readPage(payload, feed) {
+    const instructions = findInstructions(payload, feed);
+    if (!Array.isArray(instructions)) return null;
+    let bottom = null;
+    let done = false;
+    let oldest = null;
+    const entries = [];
+    for (const instruction of instructions) {
+      const kind = instruction.__typename ?? instruction.type;
+      if (kind === 'TimelineTerminateTimeline' && /bottom/i.test(instruction.direction)) done = true;
+      const batch = kind === 'TimelineAddEntries' ? instruction.entries
+        : kind === 'TimelineReplaceEntry' ? [instruction.entry] : [];
+      for (const entry of batch ?? []) {
+        if (!entry) continue;
+        if (/^bottom$/i.test(entry.content?.cursor_type ?? entry.content?.cursorType)) bottom = entry.content.value ?? null;
+        for (const item of entryItems(entry, feed)) {
+          oldest = oldest === null ? item.time : Math.min(oldest, item.time);
+          if (item.postId) entries.push(item);
+        }
+      }
+    }
+    return { entries, oldest, bottom, done };
+  }
+
   function runProfileReader(pageWindow) {
     const topLevel = pageWindow === pageWindow.parent;
     const route = profileRoute(pageWindow.location.pathname);
@@ -302,195 +491,6 @@
       } catch {
         return null;
       }
-    }
-
-    function unpack(result) {
-      return result?.tweet ?? result;
-    }
-
-    function verifiedKind(author) {
-      const type = author?.verification?.verified_type ?? author?.legacy?.verified_type;
-      if (type === 'Business') return 'business';
-      if (type === 'Government') return 'government';
-      if (author?.verification?.is_blue_verified || author?.is_blue_verified) return 'blue';
-      return null;
-    }
-
-    function extractCard(original) {
-      const values = original?.card?.legacy?.binding_values;
-      if (!Array.isArray(values)) return null;
-      const str = key => {
-        const val = values.find(entry => entry?.key === key)?.value?.string_value;
-        return typeof val === 'string' && val.trim() ? val.trim() : '';
-      };
-      let image;
-      for (const key of ['photo_image_full_size_large', 'summary_photo_image_large', 'thumbnail_image_large', 'summary_photo_image', 'thumbnail_image', 'photo_image_full_size', 'player_image']) {
-        const match = values.find(entry => entry?.key === key && typeof entry?.value?.image_value?.url === 'string');
-        if (match) { image = match.value.image_value.url; break; }
-      }
-      const url = str('card_url') || original?.card?.legacy?.url || '';
-      const title = str('title');
-      let domain = str('vanity_url') || str('domain');
-      if (!domain && /^https?:\/\//i.test(url)) {
-        try {
-          const host = new URL(url).hostname.replace(/^www\./i, '');
-          if (host !== 't.co') domain = host;
-        } catch {}
-      }
-      if (!image && !title) return null;
-      return { url, title, domain, image };
-    }
-
-    function extractPhotos(original) {
-      const photos = [];
-      for (const item of original.media_entities2 ?? []) {
-        const url = item?.media_info?.original_img_url ?? item?.media_info?.preview_image?.url ?? item?.media_url_https;
-        if (typeof url === 'string') {
-          photos.push({ url, isVideo: /video|gif/i.test(item?.media_info?.__typename ?? item?.type ?? '') });
-        }
-      }
-      if (!photos.length) {
-        for (const item of original.legacy?.extended_entities?.media ?? []) {
-          if (typeof item?.media_url_https === 'string') {
-            photos.push({ url: item.media_url_https, isVideo: item.type === 'video' || item.type === 'animated_gif' });
-          }
-        }
-      }
-      return photos.slice(0, 4);
-    }
-
-    function extractQuote(original) {
-      const quoted = unpack((original.quoted_tweet_results ?? original.quoted_status_result)?.result);
-      if (!quoted) return null;
-      const author = quoted.core?.user_results?.result;
-      const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
-      const postId = quoted.rest_id ?? quoted.legacy?.id_str;
-      if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return null;
-      const time = Number(quoted.details?.created_at_ms ?? Date.parse(quoted.legacy?.created_at));
-      const qPhotos = extractPhotos(quoted);
-      return {
-        postId, handle,
-        name: author?.core?.name ?? author?.legacy?.name ?? handle,
-        avatar: author?.avatar?.image_url ?? author?.legacy?.profile_image_url_https,
-        squareAvatar: author?.profile_image_shape === 'Square',
-        verified: verifiedKind(author),
-        time: Number.isSafeInteger(time) && time > 0 ? time : null,
-        text: quoted.note_tweet?.note_tweet_results?.result?.text ?? quoted.details?.full_text ?? quoted.legacy?.full_text ?? '',
-        media: qPhotos[0]?.url,
-      };
-    }
-
-    function tweetItemData(entryId, itemContent, feed) {
-      if (/^promoted-/i.test(entryId) || itemContent?.promotedMetadata || itemContent?.promoted_metadata) return null;
-      const result = unpack(itemContent?.tweet_results?.result);
-      if (!result) return null;
-      const time = Number(result.details?.created_at_ms ?? Date.parse(result.legacy?.created_at));
-      const eventId = result.rest_id ?? result.legacy?.id_str ?? entryId.match(/^tweet-(\d+)$/)?.[1];
-      const rtResult = result.legacy?.retweeted_status_results?.result
-        ?? result.legacy?.retweeted_status_result?.result
-        ?? result.retweeted_status_results?.result
-        ?? result.retweeted_status_result?.result;
-      const validId = typeof eventId === 'string' && /^\d+$/.test(eventId);
-      // Even an unavailable original can extend the scanned time range.
-      if (!validId || !Number.isSafeInteger(time) || time <= 0) return null;
-      // On classic X, if UserTweets ever includes a retweet, let the reposts feed own it.
-      if (feed === 'posts' && rtResult) return { time };
-      const original = feed === 'reposts' ? unpack(rtResult) : result;
-      const author = original?.core?.user_results?.result;
-      const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
-      const name = author?.core?.name ?? author?.legacy?.name;
-      const postId = original?.rest_id ?? original?.legacy?.id_str;
-      if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return { time };
-      const postTimeRaw = Number(original.details?.created_at_ms ?? Date.parse(original.legacy?.created_at));
-      const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
-      const photos = extractPhotos(original);
-      const card = photos.length ? null : extractCard(original);
-      const media = photos[0]?.url ?? card?.image;
-      const noteText = original.note_tweet?.note_tweet_results?.result?.text;
-      const urls = (original.url_entities ?? original.legacy?.entities?.urls ?? [])
-        .filter(u => typeof u?.url === 'string')
-        .map(u => ({ url: u.url, display: u.display_url || u.expanded_url || u.url, expanded: u.expanded_url || u.url }));
-      const counts = original.counts ?? original.legacy ?? {};
-      const viewsRaw = Number(original.views?.count);
-      return {
-        eventId, time, postTime, postId, handle, name: name ?? handle,
-        avatar: author.avatar?.image_url ?? author.legacy?.profile_image_url_https,
-        squareAvatar: author?.profile_image_shape === 'Square',
-        verified: verifiedKind(author),
-        text: noteText ?? original.details?.full_text ?? original.legacy?.full_text ?? '',
-        displayRange: noteText ? null : (original.details?.display_text_range ?? original.legacy?.display_text_range ?? null),
-        urls, photos, card, quote: extractQuote(original), media,
-        counts: [counts.reply_count, counts.retweet_count, counts.favorite_count, Number.isFinite(viewsRaw) ? viewsRaw : null],
-      };
-    }
-
-    function entryItems(entry, feed) {
-      const entryId = entry.entry_id ?? entry.entryId ?? '';
-      const direct = entry.content?.content ?? entry.content?.itemContent;
-      if (direct) {
-        const item = tweetItemData(entryId, direct, feed);
-        return item ? [item] : [];
-      }
-      if (Array.isArray(entry.content?.items)) {
-        const out = [];
-        for (const sub of entry.content.items) {
-          const subId = sub?.entryId ?? sub?.entry_id ?? entryId;
-          const item = tweetItemData(subId, sub?.item?.itemContent ?? sub?.item?.content, feed);
-          if (item) out.push(item);
-        }
-        return out;
-      }
-      return [];
-    }
-
-    function findInstructions(payload, feed) {
-      const timelineKey = feed === 'posts' ? 'profile_user_originals_timeline' : 'profile_user_reposts_timeline';
-      const data = payload?.data;
-      if (!data || typeof data !== 'object') return null;
-      const direct = data.user_result_by_screen_name?.result?.[timelineKey]?.timeline?.instructions
-        ?? data.user?.result?.[timelineKey]?.timeline?.instructions
-        ?? data.user?.result?.timeline_v2?.timeline?.instructions
-        ?? data.user?.result?.timeline?.timeline?.instructions;
-      if (Array.isArray(direct)) return direct;
-      const stack = [data.user_result_by_screen_name?.result, data.user?.result, data];
-      const visited = new Set();
-      while (stack.length) {
-        const node = stack.pop();
-        if (!node || typeof node !== 'object' || visited.has(node)) continue;
-        visited.add(node);
-        if (Array.isArray(node.instructions) && node.instructions.some(i =>
-          /Timeline(?:AddEntries|ReplaceEntry|TerminateTimeline|ClearCache)/i.test(i?.__typename ?? i?.type ?? ''))) {
-          return node.instructions;
-        }
-        for (const val of Object.values(node)) {
-          if (val && typeof val === 'object' && !Array.isArray(val)) stack.push(val);
-        }
-      }
-      return null;
-    }
-
-    function readPage(payload, feed) {
-      const instructions = findInstructions(payload, feed);
-      if (!Array.isArray(instructions)) return null;
-      let bottom = null;
-      let done = false;
-      let oldest = null;
-      const entries = [];
-      for (const instruction of instructions) {
-        const kind = instruction.__typename ?? instruction.type;
-        if (kind === 'TimelineTerminateTimeline' && /bottom/i.test(instruction.direction)) done = true;
-        const batch = kind === 'TimelineAddEntries' ? instruction.entries
-          : kind === 'TimelineReplaceEntry' ? [instruction.entry] : [];
-        for (const entry of batch ?? []) {
-          if (!entry) continue;
-          if (/^bottom$/i.test(entry.content?.cursor_type ?? entry.content?.cursorType)) bottom = entry.content.value ?? null;
-          for (const item of entryItems(entry, feed)) {
-            oldest = oldest === null ? item.time : Math.min(oldest, item.time);
-            if (item.postId) entries.push(item);
-          }
-        }
-      }
-      return { entries, oldest, bottom, done };
     }
 
     function emitFrame(page) {
@@ -811,9 +811,9 @@
   }
 
   function posts() {
-    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.closest('.xpa-fallback') && !post.parentElement?.closest(POST)));
+    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.closest('.xpa-fallback, .xpa-inline-loader') && !post.parentElement?.closest(POST)));
     for (const cell of document.querySelectorAll('[data-testid="cellInnerDiv"]')) {
-      if (!cell.closest('.xpa-fallback') && !cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
+      if (!cell.closest('.xpa-fallback, .xpa-inline-loader') && !cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
     }
     return visiblePosts;
   }
@@ -1430,7 +1430,8 @@
       }
       return;
     }
-    const { handle, id } = info;
+    const { id } = info;
+    const handle = post.closest('[data-xpa-profile]')?.dataset.xpaProfile ?? info.handle;
     const options = config(handle);
     const text = [...post.querySelectorAll(TEXT)].find(node => belongsTo(node, post));
     const items = candidates(post, options, id);
@@ -1529,16 +1530,18 @@
     const hash = '#xplus-all';
     const names = ['posts', 'reposts'];
     const number = new Intl.NumberFormat(undefined, { notation: 'compact' });
-    let nav, tab, tabRoot, profile, view, dismissed;
+    const renderedSources = new WeakMap();
+    let nav, tab, tabRoot, profile, view, dismissed, nativePosts;
 
     GM_addStyle(`
       [role="tablist"] .xpa-tab { position:relative; display:flex !important; justify-content:center; align-items:center;
         min-block-size:44px; min-inline-size:44px; text-decoration:none; white-space:nowrap;
-        visibility:visible !important; opacity:1 !important; color:var(--xpa-tab-ink, CanvasText) !important; }
+        visibility:visible !important; opacity:1 !important; }
+      [role="tablist"] .xpa-tab:not(:has([data-tab-underline])) { color:var(--xpa-tab-ink, CanvasText) !important; }
       .xpa-tab-label { color:inherit !important; visibility:visible !important; opacity:1 !important; font-weight:600; }
       .xpa-tab::after { content:""; position:absolute; bottom:0; left:50%; width:min(56px, 80%);
         height:4px; border-radius:9999px; transform:translateX(-50%); }
-      .xpa-tab[aria-selected="true"]::after { background:#1d9bf0; }
+      .xpa-tab[aria-selected="true"]:not(:has([data-tab-underline]))::after { background:#1d9bf0; }
       .xpa-tab[aria-selected="true"] .xpa-tab-label { font-weight:700; }
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) [data-tab-underline],
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) div:empty {
@@ -1571,8 +1574,18 @@
       .xpa-at, .xpa-counts, .xpa-repost, .xpa-time { opacity:.65; }
       .xpa-repost { font-size:13px; font-weight:700; margin:0 0 4px 50px; }
       .xpa-text { margin:2px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
-      .xpa-media { width:min(96px,25vw); height:auto; aspect-ratio:1; object-fit:cover; border-radius:8px; }
-      .xpa-counts { margin-top:8px; font-size:13px; }
+      .xpa-content { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px 12px; }
+      .xpa-post { grid-column:1; }
+      .xpa-assets { grid-column:1 / -1; margin-left:50px; min-width:0; }
+      .xpa-assets.xpa-compact { grid-column:2; grid-row:1; margin:0; }
+      .xpa-media { display:block; width:100%; height:auto; max-height:500px; object-fit:contain; border-radius:10px; }
+      .xpa-compact .xpa-media { width:min(var(--xpa-media-size),28vw); aspect-ratio:1; object-fit:cover; }
+      .xpa-photos { display:grid; gap:4px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+      .xpa-photos > :only-child { grid-column:1 / -1; }
+      .xpa-link-preview { display:block; color:inherit; text-decoration:none; overflow:hidden; border-radius:10px;
+        border:1px solid color-mix(in srgb,currentColor 16%,transparent); }
+      .xpa-link-title { display:block; padding:6px 10px; }
+      .xpa-counts { grid-column:1 / -1; margin-left:50px; font-size:13px; }
       .xpa-status { display:grid; justify-items:center; gap:8px; padding:16px; text-align:center; }
       .xpa-more[hidden] { display:none !important; }
       .xpa-more:not([hidden]) { display:inline-flex !important; align-items:center; justify-content:center;
@@ -1647,15 +1660,51 @@
       const counts = ['replies', 'reposts', 'likes'].flatMap((label, index) =>
         Number.isFinite(item.counts?.[index]) ? [number.format(item.counts[index]) + ' ' + label] : []
       );
-      if (counts.length) copy.append(element('div', 'xpa-counts', counts.join(' · ')));
       link.append(copy);
-      const media = image(item.media, 'xpa-media');
-      if (media) link.append(media);
-      node.append(link);
+      const content = element('div', 'xpa-content');
+      content.append(link);
+      const options = config(profileHandle.toLowerCase());
+      const photos = item.photos?.length ? item.photos : !item.card && item.media ? [{ url: item.media }] : [];
+      const assets = element('div', 'xpa-assets');
+      if (item.card) {
+        const compact = options.preview && item.card.image;
+        const preview = element('a', 'xpa-link-preview');
+        try {
+          const target = new URL(item.card.url);
+          if (/^https?:$/.test(target.protocol)) preview.href = target.href;
+        } catch {}
+        if (!preview.hasAttribute('href')) preview.href = link.href;
+        const description = item.card.title || item.card.domain || 'Linked article';
+        preview.title = description;
+        preview.setAttribute('aria-label', description);
+        const media = image(item.card.image, 'xpa-media');
+        if (media) preview.append(media);
+        if (!compact) preview.append(element('span', 'xpa-link-title', description));
+        if (compact) assets.classList.add('xpa-compact');
+        assets.append(preview);
+      } else if (photos.length) {
+        if (options.photo && photos.length === 1 && !photos[0].isVideo) assets.classList.add('xpa-compact');
+        assets.classList.add('xpa-photos');
+        photos.forEach(({ url }, index) => {
+          const media = image(url, 'xpa-media');
+          if (!media) return;
+          const destination = element('a');
+          destination.href = link.href + '/photo/' + (index + 1);
+          destination.setAttribute('aria-label', 'Open image ' + (index + 1));
+          destination.append(media);
+          assets.append(destination);
+        });
+      }
+      if (assets.childElementCount) {
+        assets.style.setProperty('--xpa-media-size', (Number(options.size) || 96) + 'px');
+        content.append(assets);
+      }
+      if (counts.length) content.append(element('div', 'xpa-counts', counts.join(' · ')));
+      node.append(content);
       return node;
     }
 
-    function cloneNativePost(li, item) {
+    function cloneNativePost(li, item, profileKey) {
       const imported = document.importNode(li, true);
       imported.removeAttribute('style');
       let clone = imported;
@@ -1666,6 +1715,7 @@
         clone.classList.add('xpa-cloned');
       }
       clone.dataset.xpaHref = '/' + item.handle + '/status/' + item.postId;
+      clone.dataset.xpaProfile = profileKey;
       if (item.feed === 'reposts') {
         clone.dataset.xpaRepostedAt = formatDate(item.time).full;
       }
@@ -1691,6 +1741,13 @@
         for (const li of rows) {
           const article = li.querySelector('article');
           if (!article) continue;
+          const previous = inlineTimeline && (state.get(article) ?? state.get(li));
+          if (previous) {
+            restore(previous);
+            previous.control.remove();
+            state.delete(article);
+            state.delete(li);
+          }
           const overlay = li.querySelector('a[aria-hidden="true"][href*="/status/"]');
           const links = [...article.querySelectorAll('a[href*="/status/"]')];
           const timeLink = links.find(a => a.querySelector('time') && !a.closest(QUOTE));
@@ -1698,73 +1755,27 @@
           const match = link?.getAttribute('href')?.match(/\/status\/(\d+)/);
           if (!match) continue;
           const postId = match[1];
-          if (feed.domCache.has(postId)) continue;
-          feed.domCache.set(postId, li.cloneNode(true));
+          const media = nativeMedia(li);
+          const cached = feed.domCache.get(postId);
+          if (cached && media <= cached.media) continue;
+          feed.domCache.set(postId, { node: li.cloneNode(true), media });
+          if (feed.domCache.size > 400) feed.domCache.delete(feed.domCache.keys().next().value);
           changed = true;
         }
       } catch {}
       return changed;
     }
 
+    function nativeMedia(row) {
+      return [...row.querySelectorAll('img')].filter(img => {
+        const source = img.currentSrc || img.getAttribute('src') || '';
+        return /^https:\/\//i.test(source) && !/profile_images|profile_banners|emoji/i.test(source);
+      }).length;
+    }
+
     function parseSsrPayload(payload, feedName) {
-      const timelineKey = feedName === 'posts' ? 'profile_user_originals_timeline' : 'profile_user_reposts_timeline';
-      const user = payload?.data?.user_result_by_screen_name?.result;
-      const instructions = user?.[timelineKey]?.timeline?.instructions;
-      if (!Array.isArray(instructions)) return null;
-      const unpack = r => r?.tweet ?? r;
-      let bottom = null, done = false, oldest = null;
-      const entries = [];
-      for (const inst of instructions) {
-        const kind = inst.__typename ?? inst.type;
-        if (kind === 'TimelineTerminateTimeline' && /bottom/i.test(inst.direction)) done = true;
-        const batch = kind === 'TimelineAddEntries' ? inst.entries
-          : kind === 'TimelineReplaceEntry' ? [inst.entry] : [];
-        for (const entry of batch ?? []) {
-          if (!entry) continue;
-          if (/^bottom$/i.test(entry.content?.cursor_type ?? entry.content?.cursorType)) bottom = entry.content.value ?? null;
-          const entryId = entry.entry_id ?? entry.entryId ?? '';
-          const itemContent = entry.content?.content ?? entry.content?.itemContent;
-          if (/^promoted-/i.test(entryId) || itemContent?.promotedMetadata || itemContent?.promoted_metadata) continue;
-          const result = unpack(itemContent?.tweet_results?.result);
-          if (!result) continue;
-          const time = Number(result.details?.created_at_ms ?? Date.parse(result.legacy?.created_at));
-          const eventId = result.rest_id ?? entryId.match(/^tweet-(\d+)$/)?.[1];
-          if (typeof eventId !== 'string' || !/^\d+$/.test(eventId) || !Number.isSafeInteger(time) || time <= 0) continue;
-          oldest = oldest === null ? time : Math.min(oldest, time);
-          const original = feedName === 'reposts'
-            ? unpack(result.legacy?.retweeted_status_results?.result ?? result.retweeted_status_results?.result)
-            : result;
-          const author = original?.core?.user_results?.result;
-          const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
-          const postId = original?.rest_id ?? original?.legacy?.id_str;
-          if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) continue;
-          const postTimeRaw = Number(original.details?.created_at_ms ?? Date.parse(original.legacy?.created_at));
-          const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
-          const images = original.media_entities2 ?? original.legacy?.extended_entities?.media ?? [];
-          let media = images[0]?.media_info?.original_img_url ?? images[0]?.media_info?.preview_image?.url
-            ?? images[0]?.media_url_https;
-          if (!media) {
-            const values = original.card?.legacy?.binding_values;
-            if (Array.isArray(values)) {
-              for (const k of ['photo_image_full_size_large', 'summary_photo_image_large', 'thumbnail_image_large', 'summary_photo_image', 'thumbnail_image', 'photo_image_full_size', 'player_image']) {
-                const m = values.find(v => v?.key === k && typeof v?.value?.image_value?.url === 'string');
-                if (m) { media = m.value.image_value.url; break; }
-              }
-            }
-          }
-          const counts = original.counts ?? original.legacy ?? {};
-          entries.push({
-            eventId, time, postTime, postId, handle,
-            name: author?.core?.name ?? author?.legacy?.name ?? handle,
-            avatar: author?.avatar?.image_url ?? author?.legacy?.profile_image_url_https,
-            squareAvatar: author?.profile_image_shape === 'Square',
-            text: original.note_tweet?.note_tweet_results?.result?.text ?? original.details?.full_text ?? original.legacy?.full_text ?? '',
-            media,
-            counts: [counts.reply_count, counts.retweet_count, counts.favorite_count],
-          });
-        }
-      }
-      return { cursor: null, knownCursor: true, entries, oldest, bottom, done };
+      const page = readPage(payload, feedName);
+      return page && { ...page, cursor: null, knownCursor: true };
     }
 
     function extractSsrTimeline(html, feedName) {
@@ -2220,13 +2231,16 @@
       current.timeline.before(panel);
       current.timeline.classList.add('xpa-native-hidden');
 
+      if (nativePosts?.key !== current.key) {
+        nativePosts = { key: current.key, feeds: Object.fromEntries(names.map(name => [name, new Map()])) };
+      }
       const feeds = Object.fromEntries(names.map(name => {
         const url = new URL('/' + current.handle + (name === 'reposts' ? '/reposts' : ''), location.origin);
         return [name, {
           url, ready: false, oldest: Infinity, done: false, waiting: true,
           fromSsr: false, pending: new Map(), seenCursors: new Set(), relaySeen: new Set(),
           harvestY: 0, resweptAtHeight: 0, readerInit: false, seenOps: [],
-          emptyPages: 0, deadline: Date.now() + 20000, domCache: new Map(), hasNativeDom: false,
+          emptyPages: 0, deadline: Date.now() + 20000, domCache: nativePosts.feeds[name], hasNativeDom: false,
         }];
       }));
       const onScroll = () => {
@@ -2311,10 +2325,13 @@
         current.visible = ordered;
         let cursor = current.entries.firstElementChild;
         for (const [key, item] of ordered) {
-          const cachedNative = current.feeds[item.feed]?.domCache?.get(item.postId);
+          const cached = current.feeds[item.feed]?.domCache?.get(item.postId);
+          const expectedMedia = item.photos?.length || Number(!!item.card?.image);
+          const cachedNative = cached && cached.media >= expectedMedia ? cached.node : null;
           let card = current.cards.get(key);
-          if (!card || (cachedNative && card.classList.contains('xpa-fallback'))) {
-            const nextCard = cachedNative ? cloneNativePost(cachedNative, item) : row(item, current.handle);
+          if (!card || (cachedNative && renderedSources.get(card) !== cachedNative)) {
+            const nextCard = cachedNative ? cloneNativePost(cachedNative, item, current.key) : row(item, current.handle);
+            if (cachedNative) renderedSources.set(nextCard, cachedNative);
             if (card) {
               if (cursor === card) cursor = card.nextElementSibling;
               card.remove();
@@ -2428,7 +2445,21 @@
           }
           tab.classList.remove('xpa-native-tab');
           tab.classList.add('xpa-tab');
-          tab.replaceChildren(element('span', 'xpa-tab-label', 'All'));
+          for (const child of tabRoot.querySelectorAll('[id]')) child.removeAttribute('id');
+          if (!tab.querySelector('[data-tab-underline]')) {
+            for (const underline of tab.querySelectorAll('div:empty')) underline.remove();
+          }
+          const walker = document.createTreeWalker(tab, NodeFilter.SHOW_TEXT);
+          const labels = [];
+          while (walker.nextNode()) {
+            const label = walker.currentNode;
+            if (label.textContent.trim() && !label.parentElement.closest('[hidden], [inert]')) labels.push(label);
+          }
+          if (labels.length) {
+            for (const label of labels) label.textContent = 'All';
+          } else {
+            tab.replaceChildren(element('span', 'xpa-tab-label', 'All'));
+          }
           tab.href = '/' + current.handle + hash;
           tab.setAttribute('role', 'tab');
           tab.setAttribute('aria-selected', 'false');
