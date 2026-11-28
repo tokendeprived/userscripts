@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.11
+// @version      4.0.12
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -24,20 +24,27 @@
     return pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/(with_replies|reposts|media|likes|highlights|articles))?\/?$/);
   }
 
-  function nativeRepostBundle(pageWindow) {
+  function nativeTimelineBundle(pageWindow) {
     // This is the X build used in the live proof of concept. Unknown builds keep the regular rows.
     return pageWindow.performance?.getEntriesByType?.('resource')
       ?.find(entry => entry.name === 'https://abs.twimg.com/x-web/x-web/assets/BPn6P7s6.js')?.name;
   }
 
-  function startNativeReposts(pageWindow) {
+  function repostContext(article) {
+    const label = article?.querySelector('[data-testid="socialContext"]');
+    return label && (label.querySelector('svg') || label.parentElement?.querySelector('svg'));
+  }
+
+  function startNativeTimelineRows(pageWindow) {
     const doc = pageWindow.document;
     const mounts = new Map();
-    let imports, runtime;
+    const runtimes = new Map();
+    let imports, profile;
 
-    function findRuntime(profile) {
+    function findRuntime(profile, feed) {
       if (!/^[a-z0-9_]{1,15}$/.test(profile)) return null;
-      const sample = doc.getElementById('urt:reposts:' + profile)?.querySelector('article');
+      const list = feed === 'reposts' ? 'urt:reposts:' : 'urt:profile:';
+      const sample = doc.getElementById(list + profile)?.querySelector('article');
       if (!sample) return null;
       const field = Object.keys(sample).find(key => key.startsWith('__reactFiber$'));
       let fiber = field && sample[field];
@@ -51,7 +58,7 @@
         if (!environment && typeof candidate?.getStore === 'function') environment = candidate;
         if (parent.tag === 10 && parent.type) providers.push([parent.type, value]);
       }
-      return environment && { profile, props: fiber.memoizedProps, component: fiber.type, providers, environment };
+      return environment && { props: fiber.memoizedProps, component: fiber.type, providers, environment };
     }
 
     function findItem(native, slot, ids) {
@@ -87,16 +94,34 @@
         if (!slot.isConnected) {
           mount.root?.unmount();
           mounts.delete(slot);
-        } else if (mount.error || Date.now() > mount.until && !slot.querySelector('article')) {
+        } else if (mount.root !== null && (mount.error || Date.now() > mount.until && !mount.ready)) {
           slot.parentElement.classList.remove('xpa-native-ready');
+          slot.setAttribute('aria-hidden', 'true');
           mount.root?.unmount();
           mount.root = null;
           delete slot.dataset.xpaNativeMounting;
-        } else if (!mount.ready && slot.querySelector('article')) {
+        } else if (mount.root && !mount.ready && slot.querySelector('article [role="group"]')
+          && (!slot.hasAttribute('data-xpa-expects-avatar') || slot.querySelector('article img[src*="/profile_images/"], article img[src*="/default_profile_images/"]'))
+          && (!slot.hasAttribute('data-xpa-expects-media') || slot.querySelector('article img[src*="pbs.twimg.com/media/"], article img[src*="pbs.twimg.com/card_img/"]'))
+          && (slot.dataset.xpaNativeFeed !== 'reposts' || repostContext(slot.querySelector('article')))) {
           mount.ready = true;
           slot.parentElement.classList.add('xpa-native-ready');
           slot.removeAttribute('aria-hidden');
         }
+      }
+      const route = profileRoute(pageWindow.location.pathname);
+      const key = route?.[1]?.toLowerCase();
+      if (profile !== key) {
+        runtimes.clear();
+        profile = key;
+      }
+      if (!profile || !doc.getElementById('xpa-profile')) return;
+      const url = nativeTimelineBundle(pageWindow);
+      if (!url) return;
+      const feed = route[2] === 'reposts' ? 'reposts' : !route[2] ? 'posts' : null;
+      if (feed && !runtimes.has(feed)) {
+        const runtime = findRuntime(profile, feed);
+        if (runtime) runtimes.set(feed, runtime);
       }
       const slots = [...doc.querySelectorAll('#xpa-profile [data-xpa-native-event]')].filter(slot => {
         if (mounts.has(slot)) return false;
@@ -104,23 +129,24 @@
         return bounds.bottom > -400 && bounds.top < pageWindow.innerHeight + 600;
       });
       if (!slots.length) return;
-      const url = nativeRepostBundle(pageWindow);
-      if (!url) return;
-      const profile = slots[0].dataset.xpaNativeProfile;
-      if (runtime?.profile !== profile) runtime = findRuntime(profile);
-      if (!runtime) return;
-      const available = runtime;
-      const ids = available.environment.getStore().getSource().getRecordIDs()
-        .filter(id => id.startsWith('client:urt:server:TimelineTimelineEntry:UserRepostsTimeline'));
+      const idsByFeed = new Map();
       for (const slot of slots) {
-        const item = findItem(available, slot, ids);
+        const name = slot.dataset.xpaNativeFeed;
+        const available = runtimes.get(name);
+        if (!available || slot.dataset.xpaNativeProfile !== profile) continue;
+        if (!idsByFeed.has(name)) {
+          const operation = name === 'reposts' ? 'UserRepostsTimeline' : 'UserOriginalsTimeline';
+          idsByFeed.set(name, available.environment.getStore().getSource().getRecordIDs()
+            .filter(id => id.startsWith('client:urt:server:TimelineTimelineEntry:' + operation)));
+        }
+        const item = findItem(available, slot, idsByFeed.get(name));
         if (!item) continue;
         const mount = { until: Date.now() + 5000 };
         mounts.set(slot, mount);
         slot.dataset.xpaNativeMounting = '1';
         imports ??= import(url).then(module => ({ react: module.ip(), dom: module.uf() }));
         imports.then(({ react, dom }) => {
-          if (!slot.isConnected) return;
+          if (!slot.isConnected || mount.root === null) return;
           mount.root = dom.createRoot(slot, { onUncaughtError: () => { mount.error = true; } });
           let tree = react.createElement(available.component, { ...available.props, item });
           tree = react.createElement(react.Suspense, { fallback: null }, tree);
@@ -132,7 +158,6 @@
 
     pageWindow.setInterval(() => {
       try { poll(); } catch { /* A change inside X keeps the regular rows available. */ }
-      if (!doc.querySelector('#xpa-profile')) runtime = null;
     }, 350);
   }
 
@@ -256,7 +281,7 @@
         postId,
         handle,
         name: qAuthorCore?.name ?? qAuthorLegacy?.name ?? handle,
-        avatar: deref(qAuthor?.avatar)?.image_url ?? qAuthorLegacy?.profile_image_url_https,
+        avatar: deref(qAuthor?.avatar)?.image_url || qAuthorLegacy?.profile_image_url_https,
         squareAvatar: qAuthor?.profile_image_shape === 'Square',
         verified: verifiedKind(qAuthor),
         time: Number.isSafeInteger(time) && time > 0 ? time : null,
@@ -340,7 +365,9 @@
           const noteTweet = deref(deref(deref(original.note_tweet)?.note_tweet_results)?.result);
           const text = noteTweet?.text ?? origDetails?.full_text ?? origLegacy?.full_text ?? '';
           const displayRange = noteTweet?.text ? null : (origDetails?.display_text_range ?? origLegacy?.display_text_range ?? null);
-          const avatar = deref(author?.avatar)?.image_url ?? authorLegacy?.profile_image_url_https;
+          const avatar = deref(author?.avatar)?.image_url || authorLegacy?.profile_image_url_https;
+          const actor = deref(deref(deref(result.core)?.user_results)?.result);
+          const repostedBy = deref(actor?.core)?.name ?? deref(actor?.legacy)?.name;
           const photos = extractMedia(original, origLegacy);
           const card = photos.length ? null : extractCard(original);
           const media = photos[0]?.url ?? card?.image;
@@ -350,7 +377,7 @@
           const viewsRaw = Number(deref(original.views)?.count);
           entries.push({
             eventId, time, postTime, postId, handle, name: name ?? handle,
-            avatar, squareAvatar: author?.profile_image_shape === 'Square', verified: verifiedKind(author),
+            avatar, repostedBy, squareAvatar: author?.profile_image_shape === 'Square', verified: verifiedKind(author),
             text, displayRange, urls, photos, card, quote, media,
             counts: [counts.reply_count, counts.retweet_count, counts.favorite_count, Number.isFinite(viewsRaw) ? viewsRaw : null],
           });
@@ -430,7 +457,7 @@
     return {
       postId, handle,
       name: author?.core?.name ?? author?.legacy?.name ?? handle,
-      avatar: author?.avatar?.image_url ?? author?.legacy?.profile_image_url_https,
+      avatar: author?.avatar?.image_url || author?.legacy?.profile_image_url_https,
       squareAvatar: author?.profile_image_shape === 'Square',
       verified: verifiedKind(author),
       time: Number.isSafeInteger(time) && time > 0 ? time : null,
@@ -473,7 +500,8 @@
     const viewsRaw = Number(original.views?.count);
     return {
       eventId, time, postTime, postId, handle, name: name ?? handle,
-      avatar: author.avatar?.image_url ?? author.legacy?.profile_image_url_https,
+      avatar: author.avatar?.image_url || author.legacy?.profile_image_url_https,
+      repostedBy: feed === 'reposts' ? (result.core?.user_results?.result?.core?.name ?? result.core?.user_results?.result?.legacy?.name) : undefined,
       squareAvatar: author?.profile_image_shape === 'Square',
       verified: verifiedKind(author),
       text: noteText ?? original.details?.full_text ?? original.legacy?.full_text ?? '',
@@ -716,7 +744,7 @@
 
     if (topLevel) {
       pageWindow.addEventListener('message', publishInline);
-      startNativeReposts(pageWindow);
+      startNativeTimelineRows(pageWindow);
       return false;
     }
     sendDiag();
@@ -1642,10 +1670,18 @@
 
   function installProfileAll(onNavigate) {
     const hash = '#xplus-all';
+    const returnKey = 'xplus-all-return';
     const names = ['posts', 'reposts'];
     const number = new Intl.NumberFormat(undefined, { notation: 'compact' });
     const renderedSources = new WeakMap();
-    let nav, tab, tabRoot, profile, view, dismissed, nativePosts;
+    const rowItems = new WeakMap();
+    const icons = {
+      reply: 'M20 11.5a7.5 7.5 0 0 1-7.5 7.5H11l-5 3v-5a7.5 7.5 0 1 1 14-5.5Z',
+      repost: 'm3 8 4-4 4 4M7 4v11a3 3 0 0 0 3 3h2m9-2-4 4-4-4m4 4V9a3 3 0 0 0-3-3h-2',
+      like: 'M12 20 4.6 13a5 5 0 0 1 7.4-6.7 5 5 0 0 1 7.4 6.7Z',
+      views: 'M5 17v3m5-9v9m5-14v14m5-11v11',
+    };
+    let nav, tab, tabRoot, profile, view, dismissed, nativePosts, savedFeed, photoViewer;
 
     GM_addStyle(`
       [role="tablist"] .xpa-tab { position:relative; display:flex !important; justify-content:center; align-items:center;
@@ -1686,12 +1722,14 @@
         font:15px/20px TwitterChirp, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
       .xpa-post { display:flex; align-items:flex-start; gap:10px; text-decoration:none; color:inherit; }
       .xpa-post:focus-visible, .xpa-more:focus-visible, .xpa-tab:focus-visible { outline:2px solid #1d9bf0; outline-offset:3px; }
-      .xpa-avatar { width:40px; height:40px; flex:none; border-radius:50%; object-fit:cover; }
+      .xpa-avatar { display:grid; place-items:center; width:40px; height:40px; flex:none; border-radius:50%; object-fit:cover; }
+      span.xpa-avatar { background:color-mix(in srgb,currentColor 12%,transparent); font-weight:700; }
       .xpa-avatar.xpa-square { border-radius:4px; }
       .xpa-copy { flex:1; min-width:0; font-size:15px; line-height:20px; }
       .xpa-meta { display:flex; flex-wrap:wrap; align-items:center; gap:4px; overflow-wrap:anywhere; }
-      .xpa-at, .xpa-counts, .xpa-repost, .xpa-time { opacity:.65; }
-      .xpa-repost { font-size:13px; font-weight:700; margin:0 0 4px 50px; }
+      .xpa-at, .xpa-counts, .xpa-repost, .xpa-time { color:var(--x-fg-secondary, #71767b); }
+      .xpa-repost { display:flex; align-items:center; gap:8px; font-size:13px; font-weight:700; margin:0 0 4px 26px; }
+      .xpa-repost svg { width:16px; height:16px; }
       .xpa-text { margin:2px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
       .xpa-content { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px 12px; }
       .xpa-post { grid-column:1; }
@@ -1704,8 +1742,19 @@
       .xpa-link-preview { display:block; color:inherit; text-decoration:none; overflow:hidden; border-radius:10px;
         border:1px solid color-mix(in srgb,currentColor 16%,transparent); }
       .xpa-link-title { display:block; padding:6px 10px; }
-      .xpa-counts { grid-column:1 / -1; margin-left:50px; display:flex; flex-wrap:wrap;
-        justify-content:space-between; gap:6px 16px; font-size:13px; color:#71767b; opacity:1; }
+      .xpa-quote { display:block; grid-column:1 / -1; margin-left:50px; padding:10px 12px; color:inherit;
+        text-decoration:none; border:1px solid color-mix(in srgb,currentColor 16%,transparent); border-radius:12px; }
+      .xpa-quote .xpa-avatar { width:20px; height:20px; }
+      .xpa-quote .xpa-media { margin-top:8px; max-height:270px; }
+      .xpa-counts { grid-column:1 / -1; margin:2px 0 0 50px; display:grid;
+        grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; font-size:13px; }
+      .xpa-count { display:flex; align-items:center; gap:4px; }
+      .xpa-count svg { width:19px; height:19px; flex:none; }
+      .xpa-photo-viewer { position:fixed; inset:0; z-index:2147483647; display:grid; place-items:center;
+        background:#000e; color:white; }
+      .xpa-photo-viewer img { display:block; width:auto; height:auto; max-width:100vw; max-height:100vh; object-fit:contain; }
+      .xpa-photo-close { position:absolute; inset:12px auto auto 12px; width:40px; height:40px; border:0;
+        border-radius:50%; background:#272727; color:white; font-size:25px; cursor:pointer; }
       .xpa-status { display:grid; justify-items:center; gap:8px; padding:16px; text-align:center; }
       .xpa-more[hidden] { display:none !important; }
       .xpa-more:not([hidden]) { display:inline-flex !important; align-items:center; justify-content:center;
@@ -1722,6 +1771,39 @@
       return node;
     }
 
+    function rowIcon(name) {
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('aria-hidden', 'true');
+      const line = document.createElementNS(ns, 'path');
+      line.setAttribute('d', icons[name]);
+      line.setAttribute('fill', 'none');
+      line.setAttribute('stroke', 'currentColor');
+      line.setAttribute('stroke-width', '1.7');
+      line.setAttribute('stroke-linecap', 'round');
+      line.setAttribute('stroke-linejoin', 'round');
+      svg.append(line);
+      return svg;
+    }
+
+    function photoSource(address, size) {
+      try {
+        const url = new URL(address);
+        if (url.origin !== 'https://pbs.twimg.com' || !url.pathname.startsWith('/media/')) return null;
+        url.pathname = url.pathname.replace(/:(?:thumb|small|medium|large|orig|\d+x\d+)$/, '');
+        const extension = url.pathname.match(/\.(jpg|jpeg|png|webp)$/i);
+        if (extension) {
+          url.pathname = url.pathname.slice(0, -extension[0].length);
+          url.searchParams.set('format', extension[1].toLowerCase().replace('jpeg', 'jpg'));
+        }
+        url.searchParams.set('name', size);
+        return url.href;
+      } catch {
+        return null;
+      }
+    }
+
     function image(address, className) {
       if (typeof address !== 'string') return null;
       try {
@@ -1735,6 +1817,16 @@
       } catch {
         return null;
       }
+    }
+
+    function avatar(item) {
+      const className = item.squareAvatar ? 'xpa-avatar xpa-square' : 'xpa-avatar';
+      const placeholder = element('span', className, (item.name || item.handle).trim().slice(0, 1).toUpperCase());
+      placeholder.setAttribute('aria-hidden', 'true');
+      const picture = image(item.avatar, className);
+      if (!picture) return placeholder;
+      picture.addEventListener('error', () => picture.replaceWith(placeholder), { once: true });
+      return picture;
     }
 
     function formatDate(ms) {
@@ -1759,14 +1851,14 @@
       const node = element('li', 'xpa-item xpa-fallback');
       if (item.feed === 'reposts') {
         const repostedAt = formatDate(item.time);
-        const banner = element('div', 'xpa-repost', '@' + profileHandle + ' reposted');
+        const banner = element('div', 'xpa-repost');
+        banner.append(rowIcon('repost'), element('span', '', (item.repostedBy || '@' + profileHandle) + ' reposted'));
         banner.title = 'Reposted ' + repostedAt.full;
         node.append(banner);
       }
       const link = element('a', 'xpa-post');
       link.href = '/' + item.handle + '/status/' + item.postId;
-      const avatarClass = item.squareAvatar ? 'xpa-avatar xpa-square' : 'xpa-avatar';
-      link.append(image(item.avatar, avatarClass) ?? element('span', avatarClass));
+      link.append(avatar(item));
       const copy = element('div', 'xpa-copy');
       const meta = element('div', 'xpa-meta');
       const displayMs = Number.isSafeInteger(item.postTime) && item.postTime > 0 ? item.postTime : item.time;
@@ -1784,9 +1876,6 @@
         }) : item.text;
         if (text) copy.append(element('p', 'xpa-text', text));
       }
-      const counts = ['replies', 'reposts', 'likes'].flatMap((label, index) =>
-        Number.isFinite(item.counts?.[index]) ? [number.format(item.counts[index]) + ' ' + label] : []
-      );
       link.append(copy);
       const content = element('div', 'xpa-content');
       content.append(link);
@@ -1812,12 +1901,12 @@
       } else if (photos.length) {
         if (options.photo && photos.length === 1 && !photos[0].isVideo) assets.classList.add('xpa-compact');
         assets.classList.add('xpa-photos');
-        photos.forEach(({ url }, index) => {
-          const media = image(url, 'xpa-media');
+        photos.forEach(({ url, isVideo }, index) => {
+          const media = image(photoSource(url, 'large') ?? url, 'xpa-media');
           if (!media) return;
           const destination = element('a');
-          destination.href = link.href + '/photo/' + (index + 1);
-          destination.setAttribute('aria-label', 'Open image ' + (index + 1));
+          destination.href = isVideo ? link.href : link.href + '/photo/' + (index + 1);
+          destination.setAttribute('aria-label', isVideo ? 'Open video post' : 'Open image ' + (index + 1));
           destination.append(media);
           assets.append(destination);
         });
@@ -1826,11 +1915,28 @@
         assets.style.setProperty('--xpa-media-size', (Number(options.size) || 96) + 'px');
         content.append(assets);
       }
-      if (counts.length) {
-        const footer = element('div', 'xpa-counts');
-        footer.append(...counts.map(count => element('span', '', count)));
-        content.append(footer);
+      const quote = item.quote;
+      if (quote && /^[A-Za-z0-9_]{1,15}$/.test(quote.handle) && /^\d+$/.test(quote.postId)) {
+        const quotedPost = element('a', 'xpa-quote');
+        quotedPost.href = '/' + quote.handle + '/status/' + quote.postId;
+        const header = element('div', 'xpa-meta');
+        header.append(avatar(quote), element('strong', '', quote.name || quote.handle), element('span', 'xpa-at', '@' + quote.handle));
+        quotedPost.append(header);
+        if (quote.text) quotedPost.append(element('p', 'xpa-text', quote.text));
+        const media = image(photoSource(quote.media, 'large') ?? quote.media, 'xpa-media');
+        if (media) quotedPost.append(media);
+        content.append(quotedPost);
       }
+      const footer = element('div', 'xpa-counts');
+      for (const [index, [kind, label]] of [['reply', 'Replies'], ['repost', 'Reposts'], ['like', 'Likes'], ['views', 'Views']].entries()) {
+        const count = item.counts?.[index];
+        const metric = element('span', 'xpa-count');
+        metric.title = Number.isFinite(count) ? label + ' ' + count.toLocaleString() : label;
+        metric.append(rowIcon(kind));
+        if (count > 0) metric.append(element('span', '', number.format(count)));
+        footer.append(metric);
+      }
+      content.append(footer);
       node.append(content);
       return node;
     }
@@ -1855,6 +1961,24 @@
       for (const img of clone.querySelectorAll('img')) {
         if (img.style.opacity === '0') img.style.opacity = '';
         img.classList.remove('opacity-0');
+        const article = img.closest('article');
+        if (!article || img.closest(QUOTE)) continue;
+        const source = img.getAttribute('src');
+        if (/\/profile_images\//.test(source ?? '') || img.closest('[data-testid^="UserAvatar-Container"]')) {
+          if (item.avatar && !/\/profile_images\/|\/default_profile_images\//.test(source ?? '')) {
+            const picture = image(item.avatar);
+            if (picture) img.src = picture.src;
+          }
+        } else if (photoFor(img, article).link || img.closest('[data-testid="tweetPhoto"]')) {
+          const full = photoSource(source, 'large');
+          if (full) {
+            img.removeAttribute('srcset');
+            if (img.parentElement?.tagName === 'PICTURE') {
+              for (const source of img.parentElement.querySelectorAll('source')) source.remove();
+            }
+            img.src = full;
+          }
+        }
       }
       return clone;
     }
@@ -1887,9 +2011,17 @@
           if (!match) continue;
           const postId = match[1];
           const media = nativeMedia(li);
+          const hasAvatar = !!article.querySelector('img[src*="/profile_images/"], img[src*="/default_profile_images/"]');
+          const hasActions = !!article.querySelector('[role="group"] [data-testid="reply"], [role="group"] button');
+          const complete = hasAvatar && hasActions && (feedName !== 'reposts' || !!repostContext(article));
           const cached = feed.domCache.get(postId);
-          if (cached && media <= cached.media) continue;
-          feed.domCache.set(postId, { node: li.cloneNode(true), media });
+          if (cached && Number(complete) * 10 + media <= Number(cached.complete) * 10 + cached.media) continue;
+          const snapshot = li.cloneNode(true);
+          const snapshotImages = snapshot.querySelectorAll('img');
+          for (const [index, img] of [...li.querySelectorAll('img')].entries()) {
+            if (img.currentSrc) snapshotImages[index].setAttribute('src', img.currentSrc);
+          }
+          feed.domCache.set(postId, { node: snapshot, media, complete });
           if (feed.domCache.size > 400) feed.domCache.delete(feed.domCache.keys().next().value);
           changed = true;
         }
@@ -2052,6 +2184,7 @@
       if (!view) return;
       const current = view;
       view = null;
+      clearPhotoViewer();
       current.timeline.classList.remove('xpa-native-hidden');
       unmaskInlineTimeline(current);
       current.observer?.disconnect();
@@ -2116,6 +2249,7 @@
     }
 
     function tickInline(current) {
+      if (photoViewer) return;
       const needs = Object.entries(current.feeds).filter(([, feed]) => feed.waiting && !feed.done);
       const expired = needs.find(([, feed]) => Date.now() > feed.deadline);
       if (expired) {
@@ -2159,6 +2293,105 @@
       history[replace ? 'replaceState' : 'pushState'](history.state, '', url);
     }
 
+    function savePosition(current) {
+      if (!current.visible.length) return;
+      const returnId = crypto.randomUUID();
+      const anchor = [...current.entries.children].find(card => card.getBoundingClientRect().bottom > 0);
+      const url = new URL(location.href);
+      url.hash = hash;
+      const snapshot = {
+        id: returnId, profile: current.key, y: scrollY,
+        anchor: anchor?.dataset.xpaRow, offset: anchor?.getBoundingClientRect().top,
+        rows: current.visible,
+      };
+      history.replaceState({ ...history.state, xpaReturn: returnId }, '', url);
+      savedFeed = snapshot;
+      try { sessionStorage.setItem(returnKey, JSON.stringify(snapshot)); } catch {}
+    }
+
+    function takePosition(current) {
+      if (location.hash !== hash) return null;
+      let snapshot = savedFeed;
+      try { snapshot ??= JSON.parse(sessionStorage.getItem(returnKey)); } catch {}
+      if (!snapshot || snapshot.profile !== current.key || snapshot.id !== history.state?.xpaReturn) return null;
+      savedFeed = null;
+      try { sessionStorage.removeItem(returnKey); } catch {}
+      return snapshot;
+    }
+
+    function clearPhotoViewer() {
+      if (!photoViewer) return;
+      const { overlay, focus, overflow, opened } = photoViewer;
+      photoViewer = null;
+      overlay.remove();
+      document.documentElement.style.overflow = overflow;
+      for (const feed of Object.values(view?.feeds ?? {})) {
+        if (feed.waiting) feed.deadline += Date.now() - opened;
+      }
+      if (focus?.isConnected) focus.focus({ preventScroll: true });
+    }
+
+    function syncPhotoViewer() {
+      const photo = view && history.state?.xpaPhoto;
+      const src = photo?.profile === view?.key && photoSource(photo?.src, 'orig');
+      if (!src) return clearPhotoViewer();
+      if (photoViewer?.src === src) return;
+      clearPhotoViewer();
+      const overlay = element('div', 'xpa-photo-viewer');
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-label', 'Post photo');
+      overlay.setAttribute('aria-modal', 'true');
+      const close = element('button', 'xpa-photo-close', '×');
+      close.type = 'button';
+      close.setAttribute('aria-label', 'Close photo');
+      const picture = image(src);
+      picture.loading = 'eager';
+      overlay.append(picture, close);
+      photoViewer = { overlay, src, href: location.href, focus: document.activeElement, overflow: document.documentElement.style.overflow, opened: Date.now() };
+      document.documentElement.style.overflow = 'hidden';
+      document.body.append(overlay);
+      close.focus({ preventScroll: true });
+      close.onclick = () => history.back();
+      overlay.addEventListener('click', event => {
+        if (event.target === overlay) history.back();
+      });
+      overlay.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          history.back();
+        } else if (event.key === 'Tab') event.preventDefault();
+      });
+    }
+
+    function feedClick(event, current) {
+      if (event.defaultPrevented || event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const card = event.target.closest('li[data-xpa-row]');
+      const item = rowItems.get(card);
+      if (!item || event.target.closest('.xcm-trigger, .xcm-menu')) return;
+      const picture = event.target.closest('img');
+      const article = picture?.closest('article');
+      const link = event.target.closest('a[href]') ?? (article && photoFor(picture, article).link);
+      const photo = link?.origin === location.origin && link.pathname.match(/\/status\/(\d+)\/photo\/(\d+)\/?$/);
+      const directThumbnail = link?.closest('.xcm-thumbs') && photoSource(link.href, 'orig');
+      if (photo || directThumbnail) {
+        const ownPhoto = photo && item.postId === photo[1] && item.photos?.[Number(photo[2]) - 1];
+        const clickedImage = picture ?? link.querySelector('img') ?? link.closest('[data-testid="tweetPhoto"]')?.querySelector('img');
+        const src = directThumbnail || (!ownPhoto?.isVideo && photoSource(ownPhoto?.url || clickedImage?.currentSrc || clickedImage?.src, 'orig'));
+        if (src) {
+          event.preventDefault();
+          event.stopPropagation();
+          history.pushState({ ...history.state, xpaPhoto: { profile: current.key, src } }, '', location.href);
+          syncPhotoViewer();
+          return;
+        }
+      }
+      if (link && (link.origin !== location.origin || !/\/status\/\d+(?:\/|$)/.test(link.pathname)
+        || link.target === '_blank' && !photo)) return;
+      if (!link && event.target.closest('button, [role="button"], [role="group"]') && card.querySelector('.xpa-native-mount article')) return;
+      savePosition(current);
+    }
+
     function dismiss() {
       dismissed = profile?.key;
       if (location.hash === hash) moveHash('', true);
@@ -2195,6 +2428,7 @@
         const fresh = getProfile();
         if (fresh?.key === current.key && fresh.timeline === current.timeline) {
           const y = scrollY;
+          savePosition(current);
           closeView();
           open(fresh, true);
           window.scrollTo(0, y);
@@ -2361,12 +2595,13 @@
       return current.footer.getBoundingClientRect().top < innerHeight + 350;
     }
 
-    function open(current, inline = Boolean(nativeRepostBundle(pageWindow))) {
+    function open(current, inline = Boolean(nativeTimelineBundle(pageWindow))) {
       if (!current?.timeline?.isConnected || view) return;
       const panel = element('section', 'xpa-profile');
       panel.id = 'xpa-profile';
       panel.setAttribute('aria-label', 'All posts and reposts');
       const entries = element('ul', 'xpa-entries');
+      entries.addEventListener('click', event => feedClick(event, active), true);
       entries.addEventListener('click', event => {
         if (event.defaultPrevented || event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         if (event.target.closest('a[href], .xcm-trigger, .xcm-thumbs, .xcm-menu, .xpa-native-mount')) return;
@@ -2405,6 +2640,11 @@
         timeline: current.timeline, rows: new Map(), cards: new Map(), visible: [],
         failed: false, inline: inline ? crypto.randomUUID() : null, onScroll,
       };
+      const snapshot = takePosition(current);
+      if (snapshot) {
+        active.rows = new Map(snapshot.rows);
+        active.restoredBoundary = snapshot.rows.at(-1)[1].time - 1;
+      }
       view = active;
       if (inline) {
         current.timeline.classList.remove('xpa-native-hidden');
@@ -2451,6 +2691,16 @@
       }
       selection(true);
       render(active);
+      if (snapshot) {
+        requestAnimationFrame(() => {
+          if (view !== active) return;
+          const anchor = active.cards.get(snapshot.anchor);
+          const y = anchor && Number.isFinite(snapshot.offset)
+            ? scrollY + anchor.getBoundingClientRect().top - snapshot.offset : snapshot.y;
+          window.scrollTo(0, Math.max(0, y));
+        });
+      }
+      syncPhotoViewer();
     }
 
     function loadMore(current) {
@@ -2470,26 +2720,34 @@
       const ready = feeds.every(feed => feed.ready);
       const done = feeds.every(feed => feed.done);
       const waiting = feeds.some(feed => feed.waiting);
-      if (ready) {
+      if (ready || current.restoredBoundary !== undefined) {
         // Withhold the boundary timestamp too, since another event may tie it on the next page.
-        const boundary = Math.max(...feeds.filter(feed => !feed.done).map(feed => feed.oldest));
+        const frontier = Math.max(...feeds.filter(feed => !feed.done).map(feed => feed.oldest));
+        const boundary = Math.min(frontier, current.restoredBoundary ?? Infinity);
         const ordered = [...current.rows].filter(([, item]) => item.time > boundary)
           .sort(([, a], [, b]) => b.time - a.time || b.eventId.length - a.eventId.length || b.eventId.localeCompare(a.eventId));
         current.visible = ordered;
+        const canMountNative = !!nativeTimelineBundle(pageWindow);
         let cursor = current.entries.firstElementChild;
         for (const [key, item] of ordered) {
           const cached = current.feeds[item.feed]?.domCache?.get(item.postId);
           const expectedMedia = item.photos?.length || Number(!!item.card?.image);
-          const cachedNative = cached && cached.media >= expectedMedia ? cached.node : null;
+          const cachedNative = cached?.complete && cached.media >= expectedMedia ? cached.node : null;
           let card = current.cards.get(key);
           if (!card || (cachedNative && renderedSources.get(card) !== cachedNative
             && !card.classList.contains('xpa-native-ready') && !card.querySelector('[data-xpa-native-mounting]'))) {
             const nextCard = cachedNative ? cloneNativePost(cachedNative, item, current.key) : row(item, current.handle);
+            nextCard.dataset.xpaRow = key;
+            nextCard.dataset.xpaProfile = current.key;
+            rowItems.set(nextCard, item);
             if (cachedNative) renderedSources.set(nextCard, cachedNative);
-            if (item.feed === 'reposts' && nativeRepostBundle(pageWindow)) {
+            if (canMountNative) {
               const slot = element('div', 'xpa-native-mount');
               slot.dataset.xpaNativeEvent = item.eventId;
               slot.dataset.xpaNativeProfile = current.key;
+              slot.dataset.xpaNativeFeed = item.feed;
+              if (item.avatar) slot.dataset.xpaExpectsAvatar = '';
+              if (item.photos?.some(photo => !photo.isVideo) || item.card?.image) slot.dataset.xpaExpectsMedia = '';
               slot.setAttribute('aria-hidden', 'true');
               nextCard.append(slot);
             }
@@ -2563,7 +2821,16 @@
 
     if (typeof onNavigate === 'function') {
       window.addEventListener('hashchange', onNavigate);
-      window.addEventListener('popstate', onNavigate);
+      window.addEventListener('popstate', event => {
+        const sameFeed = view && profileRoute(location.pathname)?.[1]?.toLowerCase() === view.key;
+        const photoNavigation = sameFeed && (photoViewer?.href === location.href || event.state?.xpaPhoto?.profile === view.key);
+        syncPhotoViewer();
+        if (photoNavigation) {
+          event.stopImmediatePropagation();
+          return;
+        }
+        onNavigate();
+      }, true);
       window.addEventListener('pageshow', onNavigate);
     }
     window.addEventListener('pagehide', closeView);
