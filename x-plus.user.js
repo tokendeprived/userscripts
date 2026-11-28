@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.4
+// @version      4.0.5
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -249,7 +249,8 @@
   function runProfileReader(pageWindow) {
     if (pageWindow === pageWindow.parent) return false;
     const route = pageWindow.location.pathname.match(/^\/([A-Za-z0-9_]{1,15})(\/reposts)?\/?$/);
-    const feed = new URLSearchParams(pageWindow.location.search).get('xplus-feed');
+    const feed = new URLSearchParams(pageWindow.location.search).get('xplus-feed')
+      || (typeof pageWindow.name === 'string' && pageWindow.name.startsWith('xplus-feed:') ? pageWindow.name.slice(11) : null);
     if (!route || feed !== (route[2] ? 'reposts' : 'posts')) return true;
     try {
       if (pageWindow.parent.location.origin !== pageWindow.location.origin) return true;
@@ -260,14 +261,38 @@
     const operation = feed === 'posts' ? 'UserOriginalsTimeline' : 'UserRepostsTimeline';
     const timelineKey = feed === 'posts' ? 'profile_user_originals_timeline' : 'profile_user_reposts_timeline';
     const seenCursors = new Set();
+    const seenOps = new Set();
+
+    function sendDiag() {
+      try {
+        pageWindow.parent.postMessage({ type: 'xplus:profile-diag', feed, ops: [...seenOps] }, pageWindow.location.origin);
+      } catch {}
+    }
 
     function requestInfo(address) {
       try {
         const url = new URL(address, pageWindow.location.href);
-        if (!/^https:\/\/(?:api\.)?(?:x|twitter)\.com$/.test(url.origin)
-          || !url.pathname.endsWith('/' + operation)) return null;
+        if (!/^https:\/\/(?:api\.)?(?:x|twitter)\.com$/.test(url.origin)) return null;
+        const opMatch = url.pathname.match(/\/graphql\/[^/]+\/([^/?#]+)$/);
+        if (!opMatch) return null;
+        const op = opMatch[1];
+        if (!seenOps.has(op) && seenOps.size < 20) {
+          seenOps.add(op);
+          sendDiag();
+        }
         const variables = JSON.parse(url.searchParams.get('variables') || '{}');
-        if (variables.sortByMostLiked || (variables.screenName ?? route[1]).toLowerCase() !== route[1].toLowerCase()) return null;
+        if (variables.sortByMostLiked) return null;
+        if (variables.screenName && variables.screenName.toLowerCase() !== route[1].toLowerCase()) return null;
+        if (op === operation) {
+          return { cursor: variables.cursor || null, knownCursor: url.searchParams.has('variables') };
+        }
+        // Classic X web app (/i/api/graphql/<id>/UserTweets, UserReposts*, etc., keyed by userId)
+        const excluded = /Replies|Media|Likes|Highlights|Articles|Home|Search|Notification|Conversation|TweetDetail|WhoToFollow|UserBy|Viewer|Badge|Sports|Video|Bookmark|List|Sidebar|Explore|Trend|Subscribe|SuperFollow|ProfileSpotlights/i;
+        if (excluded.test(op)) return null;
+        const matchesFeed = feed === 'posts'
+          ? /^(?:UserTweets|UserOriginals|UserPosts|ProfilePosts)/i.test(op) && !/Repost|Retweet/i.test(op)
+          : /Repost|Retweet/i.test(op) && /User|Profile|Timeline/i.test(op);
+        if (!matchesFeed) return null;
         return { cursor: variables.cursor || null, knownCursor: url.searchParams.has('variables') };
       } catch {
         return null;
@@ -350,24 +375,26 @@
       };
     }
 
-    function entryData(entry) {
-      const entryId = entry.entry_id ?? entry.entryId ?? '';
-      const itemContent = entry.content?.content ?? entry.content?.itemContent;
+    function tweetItemData(entryId, itemContent) {
       if (/^promoted-/i.test(entryId) || itemContent?.promotedMetadata || itemContent?.promoted_metadata) return null;
       const result = unpack(itemContent?.tweet_results?.result);
       if (!result) return null;
       const time = Number(result.details?.created_at_ms ?? Date.parse(result.legacy?.created_at));
-      const eventId = result.rest_id ?? entryId.match(/^tweet-(\d+)$/)?.[1];
-      const original = feed === 'reposts'
-        ? unpack(result.legacy?.retweeted_status_results?.result ?? result.retweeted_status_results?.result)
-        : result;
+      const eventId = result.rest_id ?? result.legacy?.id_str ?? entryId.match(/^tweet-(\d+)$/)?.[1];
+      const rtResult = result.legacy?.retweeted_status_results?.result
+        ?? result.legacy?.retweeted_status_result?.result
+        ?? result.retweeted_status_results?.result
+        ?? result.retweeted_status_result?.result;
+      const validId = typeof eventId === 'string' && /^\d+$/.test(eventId);
+      // Even an unavailable original can extend the scanned time range.
+      if (!validId || !Number.isSafeInteger(time) || time <= 0) return null;
+      // On classic X, if UserTweets ever includes a retweet, let the reposts feed own it.
+      if (feed === 'posts' && rtResult) return { time };
+      const original = feed === 'reposts' ? unpack(rtResult) : result;
       const author = original?.core?.user_results?.result;
       const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
       const name = author?.core?.name ?? author?.legacy?.name;
       const postId = original?.rest_id ?? original?.legacy?.id_str;
-      const validId = typeof eventId === 'string' && /^\d+$/.test(eventId);
-      // Even an unavailable original can extend the scanned time range.
-      if (!validId || !Number.isSafeInteger(time) || time <= 0) return null;
       if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return { time };
       const postTimeRaw = Number(original.details?.created_at_ms ?? Date.parse(original.legacy?.created_at));
       const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
@@ -392,9 +419,52 @@
       };
     }
 
+    function entryItems(entry) {
+      const entryId = entry.entry_id ?? entry.entryId ?? '';
+      const direct = entry.content?.content ?? entry.content?.itemContent;
+      if (direct) {
+        const item = tweetItemData(entryId, direct);
+        return item ? [item] : [];
+      }
+      if (Array.isArray(entry.content?.items)) {
+        const out = [];
+        for (const sub of entry.content.items) {
+          const subId = sub?.entryId ?? sub?.entry_id ?? entryId;
+          const item = tweetItemData(subId, sub?.item?.itemContent ?? sub?.item?.content);
+          if (item) out.push(item);
+        }
+        return out;
+      }
+      return [];
+    }
+
+    function findInstructions(payload) {
+      const data = payload?.data;
+      if (!data || typeof data !== 'object') return null;
+      const direct = data.user_result_by_screen_name?.result?.[timelineKey]?.timeline?.instructions
+        ?? data.user?.result?.[timelineKey]?.timeline?.instructions
+        ?? data.user?.result?.timeline_v2?.timeline?.instructions
+        ?? data.user?.result?.timeline?.timeline?.instructions;
+      if (Array.isArray(direct)) return direct;
+      const stack = [data.user_result_by_screen_name?.result, data.user?.result, data];
+      const visited = new Set();
+      while (stack.length) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object' || visited.has(node)) continue;
+        visited.add(node);
+        if (Array.isArray(node.instructions) && node.instructions.some(i =>
+          /Timeline(?:AddEntries|ReplaceEntry|TerminateTimeline|ClearCache)/i.test(i?.__typename ?? i?.type ?? ''))) {
+          return node.instructions;
+        }
+        for (const val of Object.values(node)) {
+          if (val && typeof val === 'object' && !Array.isArray(val)) stack.push(val);
+        }
+      }
+      return null;
+    }
+
     function readPage(payload) {
-      const user = payload?.data?.user_result_by_screen_name?.result;
-      const instructions = user?.[timelineKey]?.timeline?.instructions;
+      const instructions = findInstructions(payload);
       if (!Array.isArray(instructions)) return null;
       let bottom = null;
       let done = false;
@@ -408,10 +478,10 @@
         for (const entry of batch ?? []) {
           if (!entry) continue;
           if (/^bottom$/i.test(entry.content?.cursor_type ?? entry.content?.cursorType)) bottom = entry.content.value ?? null;
-          const item = entryData(entry);
-          if (!item) continue;
-          oldest = oldest === null ? item.time : Math.min(oldest, item.time);
-          if (item.postId) entries.push(item);
+          for (const item of entryItems(entry)) {
+            oldest = oldest === null ? item.time : Math.min(oldest, item.time);
+            if (item.postId) entries.push(item);
+          }
         }
       }
       return { entries, oldest, bottom, done };
@@ -440,24 +510,34 @@
     const nativeFetch = pageWindow.fetch;
     if (typeof nativeFetch === 'function') {
       pageWindow.fetch = function (...args) {
+        const argUrl = typeof args[0] === 'string' ? args[0] : args[0]?.url;
         const pending = nativeFetch.apply(this, args);
         pending.then(response => {
-          if (response?.ok && requestInfo(response.url)) {
-            response.clone().json().then(payload => report(response.url, payload)).catch(() => {});
+          const reqUrl = response?.url || argUrl;
+          if (response?.ok && reqUrl && requestInfo(reqUrl)) {
+            response.clone().json().then(payload => report(reqUrl, payload)).catch(() => {});
           }
         }).catch(() => {});
         return pending;
       };
     }
 
+    const xhrOpen = pageWindow.XMLHttpRequest?.prototype?.open;
+    if (typeof xhrOpen === 'function') {
+      pageWindow.XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        this.__xpaUrl = typeof url === 'string' ? url : url?.href;
+        return xhrOpen.call(this, method, url, ...rest);
+      };
+    }
     const send = pageWindow.XMLHttpRequest?.prototype?.send;
     if (typeof send === 'function') {
       pageWindow.XMLHttpRequest.prototype.send = function (...args) {
         this.addEventListener('load', () => {
           try {
-            if (this.status >= 200 && this.status < 300 && requestInfo(this.responseURL)) {
+            const reqUrl = this.responseURL || this.__xpaUrl;
+            if (this.status >= 200 && this.status < 300 && reqUrl && requestInfo(reqUrl)) {
               const payload = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
-              report(this.responseURL, payload);
+              report(reqUrl, payload);
             }
           } catch {
             // A failed or non-JSON response stays with X's own page.
@@ -467,6 +547,7 @@
       };
     }
 
+    sendDiag();
     // X's streaming SSR hydrates page 1 directly into Relay without a client fetch.
     pageWindow.addEventListener('DOMContentLoaded', pollRelay, { once: true });
     pageWindow.addEventListener('load', pollRelay, { once: true });
@@ -1394,15 +1475,22 @@
 
     GM_addStyle(`
       .xpa-tab { position:relative; text-decoration:none; }
-      .xpa-tab:not(:has([data-tab-underline]))::after { content:""; position:absolute; bottom:0; left:50%; width:26px;
-        height:4px; border-radius:4px; transform:translateX(-50%); }
+      .xpa-tab:not(:has([data-tab-underline]))::after { content:""; position:absolute; bottom:0; left:50%; width:56px;
+        height:4px; border-radius:9999px; transform:translateX(-50%); }
       .xpa-tab:not(:has([data-tab-underline]))[aria-selected="true"]::after { background:#1d9bf0; }
+      .xpa-tab:not(:has([data-tab-underline]))[aria-selected="true"],
+      .xpa-tab:not(:has([data-tab-underline]))[aria-selected="true"] span { font-weight:700 !important; opacity:1 !important; }
+      .xpa-tab:not(:has([data-tab-underline]))[aria-selected="false"] { opacity:.65; font-weight:500; }
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) [data-tab-underline],
+      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) div:empty,
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) .xpa-native-tab > :last-child {
         visibility:hidden !important; opacity:0 !important;
       }
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) {
-        opacity:.65; color:var(--x-fg-secondary, inherit) !important;
+        opacity:.65 !important; color:var(--x-fg-secondary, inherit) !important; font-weight:500 !important;
+      }
+      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) span {
+        font-weight:500 !important;
       }
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) svg {
         opacity:0 !important;
@@ -1503,9 +1591,15 @@
     }
 
     function cloneNativePost(li, item) {
-      const clone = document.importNode(li, true);
-      clone.removeAttribute('style');
-      clone.classList.add('xpa-cloned');
+      const imported = document.importNode(li, true);
+      imported.removeAttribute('style');
+      let clone = imported;
+      if (imported.tagName !== 'LI') {
+        clone = element('li', 'xpa-cloned');
+        clone.append(imported);
+      } else {
+        clone.classList.add('xpa-cloned');
+      }
       clone.dataset.xpaHref = '/' + item.handle + '/status/' + item.postId;
       if (item.feed === 'reposts') {
         clone.dataset.xpaRepostedAt = formatDate(item.time).full;
@@ -1531,8 +1625,9 @@
           const article = li.querySelector('article');
           if (!article) continue;
           const overlay = li.querySelector('a[aria-hidden="true"][href*="/status/"]');
-          const link = overlay ?? [...article.querySelectorAll('a[href*="/status/"]')]
-            .find(a => !a.closest(QUOTE));
+          const links = [...article.querySelectorAll('a[href*="/status/"]')];
+          const timeLink = links.find(a => a.querySelector('time') && !a.closest(QUOTE));
+          const link = overlay ?? timeLink ?? links.find(a => !a.closest(QUOTE));
           const match = link?.getAttribute('href')?.match(/\/status\/(\d+)/);
           if (!match) continue;
           const postId = match[1];
@@ -1637,7 +1732,7 @@
       window.fetch(pathUrl, { credentials: 'include', headers: { Accept: 'text/html' } })
         .then(r => {
           if (!r?.ok) {
-            if (feed) feed.diag = 'ssr-http-' + (r?.status ?? 'err');
+            if (feed) feed.ssrDiag = 'ssr-http-' + (r?.status ?? 'err');
             return '';
           }
           return r.text();
@@ -1646,11 +1741,23 @@
           if (!html || view !== current || current.feeds[feedName]?.ready) return;
           const page = extractSsrTimeline(html, feedName);
           if (page) consumePage(current, feedName, { ...page, fromSsr: true });
-          else if (feed) feed.diag = 'ssr-no-timeline';
+          else if (feed) feed.ssrDiag = 'ssr-no-timeline';
         })
         .catch(err => {
-          if (feed) feed.diag = 'ssr-' + (err?.name || 'err');
+          if (feed) feed.ssrDiag = 'ssr-' + (err?.name || 'err');
         });
+    }
+
+    function singleTabWrapper(node, list) {
+      let current = node;
+      while (
+        current?.parentElement
+        && current.parentElement !== list
+        && current.parentElement.querySelectorAll('[role="tab"]').length === 1
+      ) {
+        current = current.parentElement;
+      }
+      return current;
     }
 
     function getProfile() {
@@ -1662,15 +1769,14 @@
         const hasRepostsTab = links.some(link => link.pathname.toLowerCase() === base + 'reposts')
           || (route[2] === 'reposts' && links.some(link => link.pathname.toLowerCase() === base + 'with_replies'));
         if (!hasRepostsTab) continue;
-        const first = [...list.children].find(node =>
-          (node.getAttribute('role') === 'tab' || node.querySelector?.('[role="tab"]')) && node !== tab && node !== tabRoot
-        );
-        const main = list.closest('main');
-        const timeline = [...(main?.querySelectorAll('[id^="urt:"]') ?? [])]
+        const firstTab = [...list.querySelectorAll('[role="tab"]')].find(node => node !== tab && !node.classList.contains('xpa-tab'));
+        const first = singleTabWrapper(firstTab, list);
+        const container = list.closest('[data-testid="primaryColumn"]') ?? list.closest('main');
+        const timeline = [...(container?.querySelectorAll('[id^="urt:"]') ?? [])]
             .find(el => !el.closest('#xpa-profile'))?.closest('section:not(#xpa-profile)')
-          ?? [...(main?.querySelectorAll('article') ?? [])]
+          ?? [...(container?.querySelectorAll('article') ?? [])]
             .find(el => !el.closest('#xpa-profile'))?.closest('section:not(#xpa-profile)')
-          ?? [...(main?.querySelectorAll('section:not(#xpa-profile)') ?? [])].find(s => !s.contains(list));
+          ?? [...(container?.querySelectorAll('section:not(#xpa-profile)') ?? [])].find(s => !s.contains(list));
         if (first) return { handle: route[1], key: route[1].toLowerCase(), subtab: route[2], list, first, timeline };
       }
       return null;
@@ -1739,12 +1845,37 @@
       closeView();
     }
 
+    function inspectFrameDiag(feed) {
+      const parts = [];
+      if (feed.readerInit) parts.push('reader');
+      else parts.push('no-reader');
+      if (feed.seenOps?.length) parts.push('ops=' + feed.seenOps.slice(0, 5).join('|'));
+      try {
+        const win = feed.frame.contentWindow;
+        const perfOps = (win?.performance?.getEntriesByType?.('resource') ?? [])
+          .map(e => e.name?.match(/\/graphql\/[^/]+\/([^/?#]+)/)?.[1])
+          .filter(Boolean);
+        if (perfOps.length && !feed.seenOps?.length) parts.push('net=' + [...new Set(perfOps)].slice(0, 5).join('|'));
+        const arts = feed.frame.contentDocument?.querySelectorAll?.('article')?.length;
+        if (Number.isFinite(arts)) parts.push('arts=' + arts);
+      } catch (err) {
+        parts.push('frame=' + (err?.name || 'blocked'));
+      }
+      if (feed.diag) parts.push(feed.diag);
+      else if (feed.ssrDiag) parts.push(feed.ssrDiag);
+      return parts.join('; ');
+    }
+
     function expire(current, feed, reason = 'timeout') {
       feed.waiting = false;
       feed.error = reason;
+      feed.failDetail = inspectFrameDiag(feed);
       current.failed = true;
       console.warn('[X Plus] All tab failed:', Object.fromEntries(
-        Object.entries(current.feeds).map(([k, f]) => [k, { ready: f.ready, done: f.done, diag: f.diag, error: f.error }])
+        Object.entries(current.feeds).map(([k, f]) => [k, {
+          ready: f.ready, done: f.done, readerInit: f.readerInit,
+          seenOps: f.seenOps, diag: f.diag, ssrDiag: f.ssrDiag, detail: f.failDetail, error: f.error,
+        }])
       ));
       render(current);
     }
@@ -1921,6 +2052,7 @@
 
       const feeds = Object.fromEntries(names.map(name => {
         const frame = element('iframe', 'xpa-loader');
+        frame.name = 'xplus-feed:' + name;
         frame.title = 'X Plus ' + name + ' loader';
         frame.setAttribute('aria-hidden', 'true');
         frame.tabIndex = -1;
@@ -1931,7 +2063,7 @@
         return [name, {
           frame, ready: false, oldest: Infinity, done: false, waiting: true,
           fromSsr: false, pending: new Map(), seenCursors: new Set(), relaySeen: new Set(),
-          harvestY: 0, resweptAtHeight: 0,
+          harvestY: 0, resweptAtHeight: 0, readerInit: false, seenOps: [],
           emptyPages: 0, deadline: Date.now() + 20000, domCache: new Map(), hasNativeDom: false,
         }];
       }));
@@ -2016,7 +2148,7 @@
       const failInfo = current.failed
         ? Object.entries(current.feeds)
           .filter(([, f]) => f.error || !f.ready)
-          .map(([k, f]) => k + ': ' + (f.diag || f.error || 'timeout'))
+          .map(([k, f]) => k + ': ' + (f.failDetail || f.diag || f.error || 'timeout'))
           .join(', ')
         : '';
       const label = current.failed
@@ -2034,9 +2166,18 @@
     window.addEventListener('message', event => {
       const current = view;
       const page = event.data;
-      if (!current || event.origin !== location.origin || page?.type !== 'xplus:profile-page') return;
+      if (!current || event.origin !== location.origin) return;
+      if (page?.type === 'xplus:profile-diag') {
+        const feed = current.feeds[page.feed];
+        if (!feed || (event.source !== feed.frame?.contentWindow && event.source !== feed.frame?.contentWindow?.wrappedJSObject)) return;
+        feed.readerInit = true;
+        if (Array.isArray(page.ops)) feed.seenOps = page.ops;
+        return;
+      }
+      if (page?.type !== 'xplus:profile-page') return;
       const feed = current.feeds[page.feed];
       if (!feed || (event.source !== feed.frame?.contentWindow && event.source !== feed.frame?.contentWindow?.wrappedJSObject)) return;
+      feed.readerInit = true;
       consumePage(current, page.feed, page);
     });
 
@@ -2066,14 +2207,12 @@
           selection(false);
           tabRoot?.remove();
           nav = current.list;
-          // Clone a sibling link tab (including any wrapper like <div role="presentation"> on classic X)
-          // so All inherits X's exact height, typography, spacing, and active underline.
-          const template = current.list.querySelector('a[role="tab"]:not(.xpa-tab)')
+          // Clone a single inactive sibling link tab (and its own single-tab wrapper like
+          // <div role="presentation"> on classic X, never an outer multi-tab flex container!).
+          const template = current.list.querySelector('a[role="tab"][aria-selected="false"]:not(.xpa-tab)')
+            ?? current.list.querySelector('a[role="tab"]:not(.xpa-tab)')
             ?? (current.first.getAttribute('role') === 'tab' ? current.first : current.first.querySelector('[role="tab"]'));
-          let templateTop = template;
-          while (templateTop?.parentElement && templateTop.parentElement !== current.list) {
-            templateTop = templateTop.parentElement;
-          }
+          const templateTop = singleTabWrapper(template, current.list);
           if (template && template.tagName === 'A' && templateTop) {
             tabRoot = templateTop.cloneNode(true);
             tab = templateTop === template ? tabRoot : tabRoot.querySelector('a[role="tab"], [role="tab"]');
@@ -2081,6 +2220,12 @@
               tab = tabRoot = element('a', (template.className || '') + ' xpa-tab', 'All');
             } else {
               for (const el of [tabRoot, ...tabRoot.querySelectorAll('[id]')]) el.removeAttribute('id');
+              // Remove any classic-X active blue underline div copied from an active template,
+              // and clear inline text colors so All inherits active/inactive color cleanly.
+              if (!tab.querySelector('[data-tab-underline]')) {
+                for (const d of tab.querySelectorAll('div:empty')) d.remove();
+                for (const el of [tab, ...tab.querySelectorAll('[style]')]) el.style.removeProperty('color');
+              }
               tab.removeAttribute('data-active');
               tab.removeAttribute('data-composite-item-active');
               tab.classList.remove('xpa-native-tab');
