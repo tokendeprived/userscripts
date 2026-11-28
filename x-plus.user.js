@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.6
+// @version      4.0.7
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1506,16 +1506,16 @@
     let nav, tab, tabRoot, profile, view, dismissed;
 
     GM_addStyle(`
-      .xpa-tab { position:relative; text-decoration:none; }
-      .xpa-tab:not(:has([data-tab-underline]))::after { content:""; position:absolute; bottom:0; left:50%; width:56px;
+      [role="tablist"] .xpa-tab { position:relative; display:flex !important; justify-content:center; align-items:center;
+        min-block-size:44px; min-inline-size:44px; text-decoration:none; white-space:nowrap;
+        visibility:visible !important; opacity:1 !important; color:var(--xpa-tab-ink, CanvasText) !important; }
+      .xpa-tab-label { color:inherit !important; visibility:visible !important; opacity:1 !important; font-weight:600; }
+      .xpa-tab::after { content:""; position:absolute; bottom:0; left:50%; width:min(56px, 80%);
         height:4px; border-radius:9999px; transform:translateX(-50%); }
-      .xpa-tab:not(:has([data-tab-underline]))[aria-selected="true"]::after { background:#1d9bf0; }
-      .xpa-tab:not(:has([data-tab-underline]))[aria-selected="true"],
-      .xpa-tab:not(:has([data-tab-underline]))[aria-selected="true"] span { font-weight:700 !important; opacity:1 !important; }
-      .xpa-tab:not(:has([data-tab-underline]))[aria-selected="false"] { opacity:.65; font-weight:500; }
+      .xpa-tab[aria-selected="true"]::after { background:#1d9bf0; }
+      .xpa-tab[aria-selected="true"] .xpa-tab-label { font-weight:700; }
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) [data-tab-underline],
-      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) div:empty,
-      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) .xpa-native-tab > :last-child {
+      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) div:empty {
         visibility:hidden !important; opacity:0 !important;
       }
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) {
@@ -1534,7 +1534,7 @@
       .xpa-cloned { position:relative; width:100%; }
       .xpa-item { padding:12px 16px; border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent); list-style:none; }
       .xpa-post { display:flex; align-items:flex-start; gap:10px; text-decoration:none; color:inherit; }
-      .xpa-post:focus-visible, .xpa-more:focus-visible { outline:2px solid #1d9bf0; outline-offset:3px; }
+      .xpa-post:focus-visible, .xpa-more:focus-visible, .xpa-tab:focus-visible { outline:2px solid #1d9bf0; outline-offset:3px; }
       .xpa-avatar { width:40px; height:40px; flex:none; border-radius:50%; object-fit:cover; }
       .xpa-avatar.xpa-square { border-radius:4px; }
       .xpa-copy { flex:1; min-width:0; font-size:15px; line-height:20px; }
@@ -1545,8 +1545,12 @@
       .xpa-media { width:min(96px,25vw); height:auto; aspect-ratio:1; object-fit:cover; border-radius:8px; }
       .xpa-counts { margin-top:8px; font-size:13px; }
       .xpa-status { display:grid; justify-items:center; gap:8px; padding:16px; text-align:center; }
-      .xpa-more { color:inherit; background:transparent; padding:5px 12px; border-radius:16px; cursor:pointer;
-        border:1px solid color-mix(in srgb,currentColor 35%,transparent); font:inherit; }
+      .xpa-more[hidden] { display:none !important; }
+      .xpa-more:not([hidden]) { display:inline-flex !important; align-items:center; justify-content:center;
+        min-block-size:40px; padding:6px 16px; border-radius:9999px; cursor:pointer; font:inherit; font-weight:600;
+        border:1px solid #1555aa; background:#1555aa !important; color:#fff !important;
+        visibility:visible !important; opacity:1 !important; }
+      .xpa-more:not([hidden]):hover { background:#114685 !important; }
     `);
 
     function element(tag, className, text) {
@@ -1824,6 +1828,20 @@
       if (node.dataset.xpaHadSelected === '1') {
         node.setAttribute('aria-selected', 'true');
         delete node.dataset.xpaHadSelected;
+      }
+    }
+
+    function syncTabColor(first) {
+      const native = first.matches('[role="tab"]') ? first : first.querySelector('[role="tab"]');
+      if (!native) return;
+      const labels = document.createTreeWalker(native, NodeFilter.SHOW_TEXT);
+      while (labels.nextNode()) {
+        const label = labels.currentNode;
+        if (!label.textContent.trim()) continue;
+        const color = getComputedStyle(label.parentElement).color;
+        if (!color || color === 'transparent' || color === 'rgba(0, 0, 0, 0)') continue;
+        if (tab.style.getPropertyValue('--xpa-tab-ink') !== color) tab.style.setProperty('--xpa-tab-ink', color);
+        break;
       }
     }
 
@@ -2327,29 +2345,18 @@
           if (template && template.tagName === 'A' && templateTop) {
             tabRoot = templateTop.cloneNode(true);
             tab = templateTop === template ? tabRoot : tabRoot.querySelector('a[role="tab"], [role="tab"]');
-            if (!tab) {
-              tab = tabRoot = element('a', (template.className || '') + ' xpa-tab', 'All');
-            } else {
-              for (const el of [tabRoot, ...tabRoot.querySelectorAll('[id]')]) el.removeAttribute('id');
-              // Remove any classic-X active blue underline div copied from an active template,
-              // and clear inline text colors so All inherits active/inactive color cleanly.
-              if (!tab.querySelector('[data-tab-underline]')) {
-                for (const d of tab.querySelectorAll('div:empty')) d.remove();
-                for (const el of [tab, ...tab.querySelectorAll('[style]')]) el.style.removeProperty('color');
-              }
-              tab.removeAttribute('data-active');
-              tab.removeAttribute('data-composite-item-active');
-              tab.classList.remove('xpa-native-tab');
-              tab.classList.add('xpa-tab');
-              const walker = document.createTreeWalker(tab, NodeFilter.SHOW_TEXT);
-              const textNodes = [];
-              while (walker.nextNode()) if (walker.currentNode.textContent.trim()) textNodes.push(walker.currentNode);
-              for (const node of textNodes) node.textContent = 'All';
-              if (!textNodes.length) tab.textContent = 'All';
-            }
-          } else {
-            tab = tabRoot = element('a', (template?.className || '') + ' xpa-tab', 'All');
           }
+          if (!tab) tab = tabRoot = element('a', template?.className || '');
+          for (let node = tab; node; node = node.parentElement) {
+            for (const name of ['id', 'hidden', 'aria-hidden', 'inert']) node.removeAttribute(name);
+            if (node === tabRoot) break;
+          }
+          for (const name of ['aria-disabled', 'aria-label', 'aria-labelledby', 'data-active', 'data-composite-item-active']) {
+            tab.removeAttribute(name);
+          }
+          tab.classList.remove('xpa-native-tab');
+          tab.classList.add('xpa-tab');
+          tab.replaceChildren(element('span', 'xpa-tab-label', 'All'));
           tab.href = '/' + current.handle + hash;
           tab.setAttribute('role', 'tab');
           tab.setAttribute('aria-selected', 'false');
@@ -2375,6 +2382,7 @@
         if (view && (!active || !view.panel.isConnected || !view.timeline.isConnected || view.timeline !== current.timeline)) closeView();
         if (active && current.timeline) open(current);
         selection(!!view);
+        syncTabColor(current.first);
       },
     };
   }
