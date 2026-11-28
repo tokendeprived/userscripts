@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.1
+// @version      4.0.2
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -49,6 +49,104 @@
       const node = deref(ref);
       return node?.tweet ? deref(node.tweet) : node;
     };
+
+    function verifiedKind(author) {
+      const ver = deref(author?.verification);
+      const type = ver?.verified_type ?? deref(author?.legacy)?.verified_type;
+      if (type === 'Business') return 'business';
+      if (type === 'Government') return 'government';
+      if (ver?.is_blue_verified || author?.is_blue_verified) return 'blue';
+      return null;
+    }
+
+    function extractMedia(tweet, legacy) {
+      const photos = [];
+      for (const item of derefList(tweet.media_entities2)) {
+        const info = deref(item?.media_info);
+        const url = info?.original_img_url ?? deref(info?.preview_image)?.url ?? item?.media_url_https;
+        if (typeof url === 'string') {
+          const kind = info?.__typename ?? item?.type ?? '';
+          photos.push({ url, isVideo: /video|gif/i.test(kind) });
+        }
+      }
+      if (!photos.length) {
+        for (const item of derefList(deref(legacy?.extended_entities)?.media)) {
+          if (typeof item?.media_url_https === 'string') {
+            photos.push({ url: item.media_url_https, isVideo: item.type === 'video' || item.type === 'animated_gif' });
+          }
+        }
+      }
+      return photos.slice(0, 4);
+    }
+
+    function extractCard(tweet) {
+      const cardLegacy = deref(deref(tweet.card)?.legacy);
+      if (!cardLegacy) return null;
+      const bindings = derefList(cardLegacy.binding_values);
+      if (!bindings.length) return null;
+      const str = key => {
+        const match = bindings.find(b => b?.key === key);
+        const val = deref(match?.value)?.string_value;
+        return typeof val === 'string' && val.trim() ? val.trim() : '';
+      };
+      let image;
+      for (const key of ['photo_image_full_size_large', 'summary_photo_image_large', 'thumbnail_image_large', 'summary_photo_image', 'thumbnail_image', 'photo_image_full_size', 'player_image']) {
+        const match = bindings.find(b => b?.key === key);
+        const url = deref(deref(match?.value)?.image_value)?.url;
+        if (typeof url === 'string') { image = url; break; }
+      }
+      const url = str('card_url') || cardLegacy.url || '';
+      const title = str('title');
+      let domain = str('vanity_url') || str('domain');
+      if (!domain && /^https?:\/\//i.test(url)) {
+        try {
+          const host = new URL(url).hostname.replace(/^www\./i, '');
+          if (host !== 't.co') domain = host;
+        } catch {}
+      }
+      if (!image && !title) return null;
+      return { url, title, domain, image };
+    }
+
+    function extractUrls(tweet, legacy) {
+      const out = [];
+      const list = derefList(tweet.url_entities);
+      const fallback = derefList(deref(legacy?.entities)?.urls);
+      for (const u of list.length ? list : fallback) {
+        const shortUrl = u?.url;
+        const expanded = u?.expanded_url ?? u?.url;
+        const display = u?.display_url ?? expanded;
+        if (typeof shortUrl === 'string') out.push({ url: shortUrl, display: display || shortUrl, expanded: expanded || shortUrl });
+      }
+      return out;
+    }
+
+    function extractQuote(tweet) {
+      const quoted = unwrapTweet(deref(tweet.quoted_tweet_results ?? tweet.quoted_status_result)?.result);
+      if (!quoted) return null;
+      const qDetails = deref(quoted.details);
+      const qLegacy = deref(quoted.legacy);
+      const qAuthor = deref(deref(deref(quoted.core)?.user_results)?.result);
+      const qAuthorCore = deref(qAuthor?.core);
+      const qAuthorLegacy = deref(qAuthor?.legacy);
+      const handle = qAuthorCore?.screen_name ?? qAuthorLegacy?.screen_name;
+      const postId = quoted.rest_id ?? qLegacy?.id_str;
+      if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return null;
+      const time = Number(qDetails?.created_at_ms ?? Date.parse(qLegacy?.created_at));
+      const note = deref(deref(deref(quoted.note_tweet)?.note_tweet_results)?.result);
+      const qPhotos = extractMedia(quoted, qLegacy);
+      return {
+        postId,
+        handle,
+        name: qAuthorCore?.name ?? qAuthorLegacy?.name ?? handle,
+        avatar: deref(qAuthor?.avatar)?.image_url ?? qAuthorLegacy?.profile_image_url_https,
+        squareAvatar: qAuthor?.profile_image_shape === 'Square',
+        verified: verifiedKind(qAuthor),
+        time: Number.isSafeInteger(time) && time > 0 ? time : null,
+        text: note?.text ?? qDetails?.full_text ?? qLegacy?.full_text ?? '',
+        media: qPhotos[0]?.url,
+      };
+    }
 
     const ids = typeof source.getRecordIDs === 'function'
       ? source.getRecordIDs()
@@ -124,29 +222,20 @@
           const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
           const noteTweet = deref(deref(deref(original.note_tweet)?.note_tweet_results)?.result);
           const text = noteTweet?.text ?? origDetails?.full_text ?? origLegacy?.full_text ?? '';
+          const displayRange = noteTweet?.text ? null : (origDetails?.display_text_range ?? origLegacy?.display_text_range ?? null);
           const avatar = deref(author?.avatar)?.image_url ?? authorLegacy?.profile_image_url_https;
-
-          const mediaList = derefList(original.media_entities2);
-          const media0 = mediaList[0];
-          const mediaInfo = deref(media0?.media_info);
-          let media = mediaInfo?.original_img_url ?? deref(mediaInfo?.preview_image)?.url ?? media0?.media_url_https;
-          if (!media) {
-            const legacyMedia = derefList(deref(origLegacy?.extended_entities)?.media);
-            media = legacyMedia[0]?.media_url_https;
-          }
-          if (!media) {
-            const bindings = derefList(deref(deref(original.card)?.legacy)?.binding_values);
-            for (const key of ['thumbnail_image_large', 'summary_photo_image_large', 'thumbnail_image', 'summary_photo_image', 'photo_image_full_size', 'player_image']) {
-              const match = bindings.find(b => b?.key === key);
-              const url = deref(deref(match?.value)?.image_value)?.url;
-              if (typeof url === 'string') { media = url; break; }
-            }
-          }
+          const photos = extractMedia(original, origLegacy);
+          const card = photos.length ? null : extractCard(original);
+          const media = photos[0]?.url ?? card?.image;
+          const urls = extractUrls(original, origLegacy);
+          const quote = extractQuote(original);
           const counts = deref(original.counts) ?? origLegacy ?? {};
+          const viewsRaw = Number(deref(original.views)?.count);
           entries.push({
             eventId, time, postTime, postId, handle, name: name ?? handle,
-            text, avatar, media,
-            counts: [counts.reply_count, counts.retweet_count, counts.favorite_count],
+            avatar, squareAvatar: author?.profile_image_shape === 'Square', verified: verifiedKind(author),
+            text, displayRange, urls, photos, card, quote, media,
+            counts: [counts.reply_count, counts.retweet_count, counts.favorite_count, Number.isFinite(viewsRaw) ? viewsRaw : null],
           });
         }
       }
@@ -189,14 +278,76 @@
       return result?.tweet ?? result;
     }
 
-    function cardThumbnail(original) {
+    function verifiedKind(author) {
+      const type = author?.verification?.verified_type ?? author?.legacy?.verified_type;
+      if (type === 'Business') return 'business';
+      if (type === 'Government') return 'government';
+      if (author?.verification?.is_blue_verified || author?.is_blue_verified) return 'blue';
+      return null;
+    }
+
+    function extractCard(original) {
       const values = original?.card?.legacy?.binding_values;
-      if (!Array.isArray(values)) return undefined;
-      for (const key of ['thumbnail_image_large', 'summary_photo_image_large', 'thumbnail_image', 'summary_photo_image', 'photo_image_full_size', 'player_image']) {
+      if (!Array.isArray(values)) return null;
+      const str = key => {
+        const val = values.find(entry => entry?.key === key)?.value?.string_value;
+        return typeof val === 'string' && val.trim() ? val.trim() : '';
+      };
+      let image;
+      for (const key of ['photo_image_full_size_large', 'summary_photo_image_large', 'thumbnail_image_large', 'summary_photo_image', 'thumbnail_image', 'photo_image_full_size', 'player_image']) {
         const match = values.find(entry => entry?.key === key && typeof entry?.value?.image_value?.url === 'string');
-        if (match) return match.value.image_value.url;
+        if (match) { image = match.value.image_value.url; break; }
       }
-      return undefined;
+      const url = str('card_url') || original?.card?.legacy?.url || '';
+      const title = str('title');
+      let domain = str('vanity_url') || str('domain');
+      if (!domain && /^https?:\/\//i.test(url)) {
+        try {
+          const host = new URL(url).hostname.replace(/^www\./i, '');
+          if (host !== 't.co') domain = host;
+        } catch {}
+      }
+      if (!image && !title) return null;
+      return { url, title, domain, image };
+    }
+
+    function extractPhotos(original) {
+      const photos = [];
+      for (const item of original.media_entities2 ?? []) {
+        const url = item?.media_info?.original_img_url ?? item?.media_info?.preview_image?.url ?? item?.media_url_https;
+        if (typeof url === 'string') {
+          photos.push({ url, isVideo: /video|gif/i.test(item?.media_info?.__typename ?? item?.type ?? '') });
+        }
+      }
+      if (!photos.length) {
+        for (const item of original.legacy?.extended_entities?.media ?? []) {
+          if (typeof item?.media_url_https === 'string') {
+            photos.push({ url: item.media_url_https, isVideo: item.type === 'video' || item.type === 'animated_gif' });
+          }
+        }
+      }
+      return photos.slice(0, 4);
+    }
+
+    function extractQuote(original) {
+      const quoted = unpack((original.quoted_tweet_results ?? original.quoted_status_result)?.result);
+      if (!quoted) return null;
+      const author = quoted.core?.user_results?.result;
+      const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
+      const postId = quoted.rest_id ?? quoted.legacy?.id_str;
+      if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return null;
+      const time = Number(quoted.details?.created_at_ms ?? Date.parse(quoted.legacy?.created_at));
+      const qPhotos = extractPhotos(quoted);
+      return {
+        postId, handle,
+        name: author?.core?.name ?? author?.legacy?.name ?? handle,
+        avatar: author?.avatar?.image_url ?? author?.legacy?.profile_image_url_https,
+        squareAvatar: author?.profile_image_shape === 'Square',
+        verified: verifiedKind(author),
+        time: Number.isSafeInteger(time) && time > 0 ? time : null,
+        text: quoted.note_tweet?.note_tweet_results?.result?.text ?? quoted.details?.full_text ?? quoted.legacy?.full_text ?? '',
+        media: qPhotos[0]?.url,
+      };
     }
 
     function entryData(entry) {
@@ -220,18 +371,24 @@
       if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return { time };
       const postTimeRaw = Number(original.details?.created_at_ms ?? Date.parse(original.legacy?.created_at));
       const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
-      const images = original.media_entities2 ?? original.legacy?.extended_entities?.media ?? [];
-      const media = images[0]?.media_info?.original_img_url ?? images[0]?.media_info?.preview_image?.url
-        ?? images[0]?.media_url_https ?? original.legacy?.extended_entities?.media?.[0]?.media_url_https
-        ?? cardThumbnail(original);
+      const photos = extractPhotos(original);
+      const card = photos.length ? null : extractCard(original);
+      const media = photos[0]?.url ?? card?.image;
+      const noteText = original.note_tweet?.note_tweet_results?.result?.text;
+      const urls = (original.url_entities ?? original.legacy?.entities?.urls ?? [])
+        .filter(u => typeof u?.url === 'string')
+        .map(u => ({ url: u.url, display: u.display_url || u.expanded_url || u.url, expanded: u.expanded_url || u.url }));
       const counts = original.counts ?? original.legacy ?? {};
+      const viewsRaw = Number(original.views?.count);
       return {
         eventId, time, postTime, postId, handle, name: name ?? handle,
-        text: original.note_tweet?.note_tweet_results?.result?.text
-          ?? original.details?.full_text ?? original.legacy?.full_text ?? '',
         avatar: author.avatar?.image_url ?? author.legacy?.profile_image_url_https,
-        media,
-        counts: [counts.reply_count, counts.retweet_count, counts.favorite_count],
+        squareAvatar: author?.profile_image_shape === 'Square',
+        verified: verifiedKind(author),
+        text: noteText ?? original.details?.full_text ?? original.legacy?.full_text ?? '',
+        displayRange: noteText ? null : (original.details?.display_text_range ?? original.legacy?.display_text_range ?? null),
+        urls, photos, card, quote: extractQuote(original), media,
+        counts: [counts.reply_count, counts.retweet_count, counts.favorite_count, Number.isFinite(viewsRaw) ? viewsRaw : null],
       };
     }
 
@@ -515,9 +672,9 @@
   }
 
   function posts() {
-    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.closest('.xpa-profile') && !post.parentElement?.closest(POST)));
+    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.closest('.xpa-fallback') && !post.parentElement?.closest(POST)));
     for (const cell of document.querySelectorAll('[data-testid="cellInnerDiv"]')) {
-      if (!cell.closest('.xpa-profile') && !cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
+      if (!cell.closest('.xpa-fallback') && !cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
     }
     return visiblePosts;
   }
@@ -948,8 +1105,13 @@
 
   function candidates(post, options, id) {
     if (!options.photo && !options.preview) return [];
-    const items = [];
+    const photos = [];
+    const previews = [];
     const cards = new Set();
+    const photoLinks = new Set();
+    for (const link of post.querySelectorAll('a[href*="/photo/"]')) {
+      if (belongsTo(link, post) && path(link).includes('/status/' + id + '/photo/')) photoLinks.add(path(link));
+    }
     for (const img of post.querySelectorAll('img')) {
       if (!belongsTo(img, post) || img.closest('.xcm-thumbs, ' + VIDEO)) continue;
       const source = img.currentSrc || img.getAttribute('src');
@@ -959,16 +1121,17 @@
       const ownPhoto = photoLink && path(photoLink).includes('/status/' + id + '/photo/');
       const card = img.closest(CARD + ', ' + CARD_MEDIA + ', a[href*="t.co/"]');
       if (options.photo && (ownPhoto || (!photoLink && photoContainer && !card))) {
-        items.push({ img, source, href: ownPhoto ? photoLink.href : source, kind: 'photo', root: ownPhoto ? photoRoot : photoContainer });
+        photos.push({ img, source, href: ownPhoto ? photoLink.href : source, kind: 'photo', root: ownPhoto ? photoRoot : photoContainer });
       } else if (options.preview) {
         const preview = previewCard(img, source, post);
         if (preview && !cards.has(preview.root)) {
           cards.add(preview.root);
-          items.push(preview);
+          previews.push(preview);
         }
       }
     }
-    return items;
+    // Only compact single-photo posts; leave multi-photo grids intact so thumbnails don't stack vertically.
+    return [...(photos.length === 1 && photoLinks.size <= 1 ? photos : []), ...previews];
   }
 
   function collapse(item, post, images) {
@@ -1208,17 +1371,20 @@
       .xpa-native-hidden { display:none !important; }
       .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
         opacity:0; pointer-events:none; border:0; z-index:-1; }
-      .xpa-item { padding:12px 16px; border-bottom:1px solid color-mix(in srgb,currentColor 16%,transparent); }
+      .xpa-entries { list-style:none; margin:0; padding:0; width:100%; }
+      .xpa-cloned { position:relative; width:100%; }
+      .xpa-item { padding:12px 16px; border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent); list-style:none; }
       .xpa-post { display:flex; align-items:flex-start; gap:10px; text-decoration:none; color:inherit; }
       .xpa-post:focus-visible, .xpa-more:focus-visible { outline:2px solid #1d9bf0; outline-offset:3px; }
-      .xpa-avatar { width:38px; height:38px; flex:none; border-radius:50%; object-fit:cover; }
-      .xpa-copy { flex:1; min-width:0; }
-      .xpa-meta { display:flex; flex-wrap:wrap; gap:4px; overflow-wrap:anywhere; }
+      .xpa-avatar { width:40px; height:40px; flex:none; border-radius:50%; object-fit:cover; }
+      .xpa-avatar.xpa-square { border-radius:4px; }
+      .xpa-copy { flex:1; min-width:0; font-size:15px; line-height:20px; }
+      .xpa-meta { display:flex; flex-wrap:wrap; align-items:center; gap:4px; overflow-wrap:anywhere; }
       .xpa-at, .xpa-counts, .xpa-repost, .xpa-time { opacity:.65; }
-      .xpa-repost { font-size:.82em; margin:0 0 5px 48px; }
-      .xpa-text { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+      .xpa-repost { font-size:13px; font-weight:700; margin:0 0 4px 50px; }
+      .xpa-text { margin:2px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
       .xpa-media { width:min(96px,25vw); height:auto; aspect-ratio:1; object-fit:cover; border-radius:8px; }
-      .xpa-counts { margin-top:6px; font-size:.8em; }
+      .xpa-counts { margin-top:8px; font-size:13px; }
       .xpa-status { display:grid; justify-items:center; gap:8px; padding:16px; text-align:center; }
       .xpa-more { color:inherit; background:transparent; padding:5px 12px; border-radius:16px; cursor:pointer;
         border:1px solid color-mix(in srgb,currentColor 35%,transparent); font:inherit; }
@@ -1248,27 +1414,41 @@
 
     function formatDate(ms) {
       const date = new Date(ms);
+      const diff = Date.now() - ms;
+      let short;
+      if (diff >= 0 && diff < 60000) short = Math.max(1, Math.floor(diff / 1000)) + 's';
+      else if (diff >= 0 && diff < 3600000) short = Math.floor(diff / 60000) + 'm';
+      else if (diff >= 0 && diff < 86400000) short = Math.floor(diff / 3600000) + 'h';
+      else {
+        const sameYear = date.getFullYear() === new Date().getFullYear();
+        short = date.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
+      }
       return {
-        label: date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
+        short,
+        full: date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
         iso: date.toISOString(),
       };
     }
 
     function row(item, profileHandle) {
-      const node = element('article', 'xpa-item');
+      const node = element('li', 'xpa-item xpa-fallback');
       if (item.feed === 'reposts') {
         const repostedAt = formatDate(item.time);
-        node.append(element('div', 'xpa-repost', '@' + profileHandle + ' reposted · ' + repostedAt.label));
+        const banner = element('div', 'xpa-repost', '@' + profileHandle + ' reposted');
+        banner.title = 'Reposted ' + repostedAt.full;
+        node.append(banner);
       }
       const link = element('a', 'xpa-post');
       link.href = '/' + item.handle + '/status/' + item.postId;
-      link.append(image(item.avatar, 'xpa-avatar') ?? element('span', 'xpa-avatar'));
+      const avatarClass = item.squareAvatar ? 'xpa-avatar xpa-square' : 'xpa-avatar';
+      link.append(image(item.avatar, avatarClass) ?? element('span', avatarClass));
       const copy = element('div', 'xpa-copy');
       const meta = element('div', 'xpa-meta');
       const displayMs = Number.isSafeInteger(item.postTime) && item.postTime > 0 ? item.postTime : item.time;
       const displayDate = formatDate(displayMs);
-      const time = element('time', 'xpa-time', displayDate.label);
+      const time = element('time', 'xpa-time', '· ' + displayDate.short);
       time.dateTime = displayDate.iso;
+      time.title = displayDate.full;
       meta.append(element('strong', '', item.name || item.handle), element('span', 'xpa-at', '@' + item.handle), time);
       copy.append(meta);
       if (item.text) copy.append(element('p', 'xpa-text', item.text));
@@ -1281,6 +1461,46 @@
       if (media) link.append(media);
       node.append(link);
       return node;
+    }
+
+    function cloneNativePost(li, item) {
+      const clone = document.importNode(li, true);
+      clone.removeAttribute('style');
+      clone.classList.add('xpa-cloned');
+      clone.dataset.xpaHref = '/' + item.handle + '/status/' + item.postId;
+      if (item.feed === 'reposts') {
+        clone.dataset.xpaRepostedAt = formatDate(item.time).full;
+      }
+      for (const el of [clone, ...clone.querySelectorAll('[id]')]) el.removeAttribute('id');
+      for (const img of clone.querySelectorAll('img')) {
+        if (img.style.opacity === '0') img.style.opacity = '';
+        img.classList.remove('opacity-0');
+      }
+      return clone;
+    }
+
+    function harvestDom(current, feedName) {
+      const feed = current.feeds[feedName];
+      if (!feed) return false;
+      let changed = false;
+      try {
+        const doc = feed.frame.contentDocument;
+        if (!doc) return false;
+        for (const li of doc.querySelectorAll('main li')) {
+          const article = li.querySelector('article');
+          if (!article) continue;
+          const overlay = li.querySelector('a[aria-hidden="true"][href*="/status/"]');
+          const link = overlay ?? [...article.querySelectorAll('a[href*="/status/"]')]
+            .find(a => !a.closest(QUOTE));
+          const match = link?.getAttribute('href')?.match(/\/status\/(\d+)/);
+          if (!match) continue;
+          const postId = match[1];
+          if (feed.domCache.has(postId)) continue;
+          feed.domCache.set(postId, li.cloneNode(true));
+          changed = true;
+        }
+      } catch {}
+      return changed;
     }
 
     function getProfile() {
@@ -1396,34 +1616,63 @@
     }
 
     function tick(current) {
+      let harvested = false;
       for (const [name, feed] of Object.entries(current.feeds)) {
-        if (!feed.waiting) continue;
-        if (Date.now() > feed.deadline) {
-          expire(current, feed);
-          continue;
+        if (harvestDom(current, name)) {
+          feed.hasNativeDom = true;
+          harvested = true;
         }
-        // Fallback for same-origin iframe Relay reading even if the iframe reader didn't post yet.
-        try {
-          const doc = feed.frame.contentDocument;
-          if (doc) {
-            for (const page of readRelayFeed(doc, name, current.handle)) {
-              consumePage(current, name, page);
-            }
+        if (feed.waiting) {
+          if (Date.now() > feed.deadline) {
+            expire(current, feed);
+            continue;
           }
-        } catch {}
-        if (!feed.waiting || !feed.ready || current.failed) continue;
-        try {
-          const win = feed.frame.contentWindow;
-          const scrolling = win.document.scrollingElement;
-          if (scrolling) {
-            if (win.scrollY + win.innerHeight >= scrolling.scrollHeight - 4 && scrolling.scrollHeight > win.innerHeight) {
-              win.scrollTo(0, Math.max(0, scrolling.scrollHeight - win.innerHeight - 120));
+          // Fallback for same-origin iframe Relay reading even if the iframe reader didn't post yet.
+          try {
+            const doc = feed.frame.contentDocument;
+            if (doc) {
+              for (const page of readRelayFeed(doc, name, current.handle)) {
+                consumePage(current, name, page);
+              }
             }
-            win.scrollTo(0, scrolling.scrollHeight);
+          } catch {}
+          if (!feed.waiting || !feed.ready || current.failed) continue;
+          try {
+            const win = feed.frame.contentWindow;
+            const scrolling = win.document.scrollingElement;
+            if (scrolling) {
+              if (feed.hasNativeDom && win.scrollY + win.innerHeight < scrolling.scrollHeight - 4) {
+                const step = Math.max(450, Math.floor((win.innerHeight || 800) * 0.75));
+                win.scrollTo(0, Math.min(scrolling.scrollHeight, win.scrollY + step));
+              } else {
+                if (win.scrollY + win.innerHeight >= scrolling.scrollHeight - 4 && scrolling.scrollHeight > win.innerHeight) {
+                  win.scrollTo(0, Math.max(0, scrolling.scrollHeight - win.innerHeight - 120));
+                }
+                win.scrollTo(0, scrolling.scrollHeight);
+              }
+            }
+          } catch {
+            expire(current, feed);
           }
-        } catch {
-          expire(current, feed);
+        } else if (feed.ready && feed.hasNativeDom && !current.failed) {
+          // Step-scroll through unharvested visible items so X's virtualizer mounts their real HTML.
+          const missing = current.visible.some(([, item]) => item.feed === name && !feed.domCache.has(item.postId));
+          if (missing) {
+            try {
+              const win = feed.frame.contentWindow;
+              const scrolling = win.document.scrollingElement;
+              const maxSafe = scrolling ? Math.max(0, scrolling.scrollHeight - (win.innerHeight || 800) - 450) : 0;
+              if (scrolling && win.scrollY < maxSafe) {
+                const step = Math.max(450, Math.floor((win.innerHeight || 800) * 0.75));
+                win.scrollTo(0, Math.min(maxSafe, win.scrollY + step));
+              }
+            } catch {}
+          }
         }
+      }
+      if (harvested) {
+        render(current);
+        onNavigate?.();
       }
     }
 
@@ -1437,7 +1686,14 @@
       const panel = element('section', 'xpa-profile');
       panel.id = 'xpa-profile';
       panel.setAttribute('aria-label', 'All posts and reposts');
-      const entries = element('div', 'xpa-entries');
+      const entries = element('ul', 'xpa-entries');
+      entries.addEventListener('click', event => {
+        if (event.defaultPrevented || event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (event.target.closest('a[href], .xcm-trigger, .xcm-thumbs, .xcm-menu')) return;
+        const cloned = event.target.closest('.xpa-cloned');
+        const href = cloned?.dataset.xpaHref;
+        if (href) location.assign(href);
+      });
       const footer = element('div', 'xpa-status');
       const status = element('span');
       status.setAttribute('role', 'status');
@@ -1457,7 +1713,10 @@
         const url = new URL('/' + current.handle + (name === 'reposts' ? '/reposts' : ''), location.origin);
         url.searchParams.set('xplus-feed', name);
         frame.src = url.href;
-        return [name, { frame, ready: false, oldest: Infinity, done: false, waiting: true, emptyPages: 0, deadline: Date.now() + 20000 }];
+        return [name, {
+          frame, ready: false, oldest: Infinity, done: false, waiting: true,
+          emptyPages: 0, deadline: Date.now() + 20000, domCache: new Map(), hasNativeDom: false,
+        }];
       }));
       const onScroll = () => {
         if (shouldLoadMore(active)) loadMore(active);
@@ -1465,7 +1724,7 @@
       const active = {
         handle: current.handle,
         feeds, panel, entries, footer, status, more,
-        timeline: current.timeline, rows: new Map(), cards: new Map(),
+        timeline: current.timeline, rows: new Map(), cards: new Map(), visible: [],
         failed: false, onScroll,
       };
       view = active;
@@ -1476,7 +1735,7 @@
         } else loadMore(active);
       };
       for (const feed of Object.values(feeds)) document.body.append(feed.frame);
-      active.timer = setInterval(() => tick(active), 550);
+      active.timer = setInterval(() => tick(active), 280);
       window.addEventListener('scroll', onScroll, { passive: true });
       if (typeof IntersectionObserver === 'function') {
         active.observer = new IntersectionObserver(list => {
@@ -1510,11 +1769,18 @@
         const boundary = Math.max(...feeds.filter(feed => !feed.done).map(feed => feed.oldest));
         const ordered = [...current.rows].filter(([, item]) => item.time > boundary)
           .sort(([, a], [, b]) => b.time - a.time || b.eventId.length - a.eventId.length || b.eventId.localeCompare(a.eventId));
+        current.visible = ordered;
         let cursor = current.entries.firstElementChild;
         for (const [key, item] of ordered) {
+          const cachedNative = current.feeds[item.feed]?.domCache?.get(item.postId);
           let card = current.cards.get(key);
-          if (!card) {
-            card = row(item, current.handle);
+          if (!card || (cachedNative && card.classList.contains('xpa-fallback'))) {
+            const nextCard = cachedNative ? cloneNativePost(cachedNative, item) : row(item, current.handle);
+            if (card) {
+              if (cursor === card) cursor = card.nextElementSibling;
+              card.remove();
+            }
+            card = nextCard;
             current.cards.set(key, card);
           }
           if (card !== cursor) current.entries.insertBefore(card, cursor);
@@ -1654,7 +1920,7 @@
   new MutationObserver(records => {
     if (records.some(record => {
       const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
-      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-mirror, .xcm-thumbs, .xpa-profile, .xpa-tab');
+      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-mirror, .xcm-thumbs, .xpa-tab, .xpa-status, .xpa-fallback');
     })) schedule();
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
