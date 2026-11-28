@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.5
+// @version      4.0.6
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -10,6 +10,7 @@
 // @grant        GM_addStyle
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
 // @grant        unsafeWindow
 // @connect      cdn.jsdelivr.net
 // @run-at       document-start
@@ -20,6 +21,14 @@
   'use strict';
 
   // @@READER_START@@
+  function profileLoaderToken(pageWindow) {
+    return pageWindow.location.hash.match(/^#xplus-loader=([a-f0-9]{32})$/)?.[1];
+  }
+
+  function profileChannel(pageWindow, token) {
+    return new pageWindow.BroadcastChannel('xplus:profile:' + token);
+  }
+
   function readRelayFeed(doc, feed, screenName, seenCursors) {
     const operation = feed === 'posts' ? 'UserOriginalsTimeline' : 'UserRepostsTimeline';
     const start = doc?.querySelector?.('article, [id^="urt:profile:"], main') || doc?.body;
@@ -247,15 +256,38 @@
   }
 
   function runProfileReader(pageWindow) {
-    if (pageWindow === pageWindow.parent) return false;
+    const topLevel = pageWindow === pageWindow.parent;
+    const token = topLevel && profileLoaderToken(pageWindow);
+    if (topLevel && !token) return false;
     const route = pageWindow.location.pathname.match(/^\/([A-Za-z0-9_]{1,15})(\/reposts)?\/?$/);
-    const feed = new URLSearchParams(pageWindow.location.search).get('xplus-feed')
+    if (!route) return true;
+    const expected = route[2] ? 'reposts' : 'posts';
+    const feed = topLevel ? expected : new URLSearchParams(pageWindow.location.search).get('xplus-feed')
       || (typeof pageWindow.name === 'string' && pageWindow.name.startsWith('xplus-feed:') ? pageWindow.name.slice(11) : null);
-    if (!route || feed !== (route[2] ? 'reposts' : 'posts')) return true;
+    if (feed !== expected) return true;
+    let channel;
     try {
-      if (pageWindow.parent.location.origin !== pageWindow.location.origin) return true;
+      if (topLevel) channel = profileChannel(pageWindow, token);
+      else if (pageWindow.parent.location.origin !== pageWindow.location.origin) return true;
     } catch {
       return true;
+    }
+
+    function deliver(message) {
+      if (channel) channel.postMessage(message);
+      else pageWindow.parent.postMessage(message, pageWindow.location.origin);
+    }
+
+    if (channel) {
+      channel.addEventListener('message', event => {
+        if (event.data?.type !== 'xplus:profile-next') return;
+        const scrolling = pageWindow.document.scrollingElement;
+        if (!scrolling) return;
+        const bottom = scrolling.scrollHeight - pageWindow.innerHeight;
+        if (bottom > 0 && pageWindow.scrollY >= bottom - 4) pageWindow.scrollTo(0, Math.max(0, bottom - 120));
+        pageWindow.scrollTo(0, scrolling.scrollHeight);
+      });
+      pageWindow.addEventListener('pagehide', () => channel.close(), { once: true });
     }
 
     const operation = feed === 'posts' ? 'UserOriginalsTimeline' : 'UserRepostsTimeline';
@@ -265,7 +297,7 @@
 
     function sendDiag() {
       try {
-        pageWindow.parent.postMessage({ type: 'xplus:profile-diag', feed, ops: [...seenOps] }, pageWindow.location.origin);
+        deliver({ type: 'xplus:profile-diag', feed, ops: [...seenOps] });
       } catch {}
     }
 
@@ -491,7 +523,7 @@
       const key = page.knownCursor ? (page.cursor ?? '__initial__') : null;
       if (key && seenCursors.has(key)) return;
       if (key) seenCursors.add(key);
-      pageWindow.parent.postMessage({ type: 'xplus:profile-page', feed, ...page }, pageWindow.location.origin);
+      deliver({ type: 'xplus:profile-page', feed, ...page });
     }
 
     function report(address, payload) {
@@ -1829,8 +1861,45 @@
       window.removeEventListener('scroll', current.onScroll);
       clearInterval(current.timer);
       current.panel.remove();
-      for (const feed of Object.values(current.feeds)) feed.frame.remove();
+      for (const feed of Object.values(current.feeds)) {
+        feed.frame?.remove();
+        releaseTab(feed);
+      }
       selection(false);
+    }
+
+    function closeTab(tab) {
+      try { Promise.resolve(tab?.close()).catch(() => {}); } catch {}
+    }
+
+    function releaseTab(feed) {
+      feed.channel?.close();
+      feed.channel = null;
+      closeTab(feed.tab);
+      feed.tab = null;
+    }
+
+    function canUseTabs(current) {
+      return current.frameBlocked && typeof GM_openInTab === 'function'
+        && typeof pageWindow.BroadcastChannel === 'function';
+    }
+
+    async function openFeedTab(current, name, url) {
+      const feed = current.feeds[name];
+      try {
+        const token = crypto.randomUUID().replaceAll('-', '');
+        url.hash = 'xplus-loader=' + token;
+        feed.channel = profileChannel(pageWindow, token);
+        feed.channel.addEventListener('message', event => receivePage(current, name, event.data));
+        const options = { active: false, setParent: true };
+        if (typeof GM_info !== 'undefined' && GM_info.isIncognito) options.incognito = true;
+        const tab = await GM_openInTab(url.href, options);
+        if (view !== current || current.failed || feed.done) closeTab(tab);
+        else if (tab) feed.tab = tab;
+        else expire(current, feed, 'could not open the timeline tab');
+      } catch {
+        if (view === current && !current.failed) expire(current, feed, 'could not open the timeline tab');
+      }
     }
 
     function moveHash(value, replace = false) {
@@ -1847,30 +1916,37 @@
 
     function inspectFrameDiag(feed) {
       const parts = [];
+      let blocked = false;
       if (feed.readerInit) parts.push('reader');
       else parts.push('no-reader');
       if (feed.seenOps?.length) parts.push('ops=' + feed.seenOps.slice(0, 5).join('|'));
       try {
-        const win = feed.frame.contentWindow;
+        const win = feed.frame?.contentWindow;
         const perfOps = (win?.performance?.getEntriesByType?.('resource') ?? [])
           .map(e => e.name?.match(/\/graphql\/[^/]+\/([^/?#]+)/)?.[1])
           .filter(Boolean);
         if (perfOps.length && !feed.seenOps?.length) parts.push('net=' + [...new Set(perfOps)].slice(0, 5).join('|'));
-        const arts = feed.frame.contentDocument?.querySelectorAll?.('article')?.length;
+        const arts = win?.document?.querySelectorAll?.('article')?.length;
         if (Number.isFinite(arts)) parts.push('arts=' + arts);
       } catch (err) {
+        blocked = err?.name === 'SecurityError';
         parts.push('frame=' + (err?.name || 'blocked'));
       }
       if (feed.diag) parts.push(feed.diag);
       else if (feed.ssrDiag) parts.push(feed.ssrDiag);
-      return parts.join('; ');
+      return { detail: parts.join('; '), blocked };
     }
 
     function expire(current, feed, reason = 'timeout') {
       feed.waiting = false;
       feed.error = reason;
-      feed.failDetail = inspectFrameDiag(feed);
+      const { detail, blocked } = inspectFrameDiag(feed);
+      if (blocked) current.frameBlocked = true;
+      feed.failDetail = [reason === 'timeout' ? '' : reason, detail].filter(Boolean).join('; ');
       current.failed = true;
+      if (current.tabMode) {
+        for (const state of Object.values(current.feeds)) releaseTab(state);
+      }
       console.warn('[X Plus] All tab failed:', Object.fromEntries(
         Object.entries(current.feeds).map(([k, f]) => [k, {
           ready: f.ready, done: f.done, readerInit: f.readerInit,
@@ -1931,6 +2007,7 @@
         feed.done = page.done === true || !feed.bottom;
         if (feed.done) feed.waiting = false;
       }
+      if (feed.done && current.tabMode) releaseTab(feed);
 
       if (!feed.done && feed.bottom && feed.pending.has(feed.bottom)) {
         const next = feed.pending.get(feed.bottom);
@@ -1945,6 +2022,16 @@
     function tick(current) {
       let harvested = false;
       for (const [name, feed] of Object.entries(current.feeds)) {
+        if (current.tabMode) {
+          if (current.failed || feed.done) continue;
+          if (feed.tab?.closed) expire(current, feed, 'the timeline tab was closed');
+          else if (feed.waiting && Date.now() > feed.deadline) expire(current, feed);
+          else if (feed.waiting && feed.ready && Date.now() >= (feed.nextScroll ?? 0)) {
+            feed.channel?.postMessage({ type: 'xplus:profile-next' });
+            feed.nextScroll = Date.now() + 600;
+          }
+          continue;
+        }
         if (harvestDom(current, name)) {
           feed.hasNativeDom = true;
           harvested = true;
@@ -2027,7 +2114,7 @@
       return current.footer.getBoundingClientRect().top < innerHeight + 350;
     }
 
-    function open(current) {
+    function open(current, tabMode = false) {
       if (!current?.timeline?.isConnected || view) return;
       const panel = element('section', 'xpa-profile');
       panel.id = 'xpa-profile';
@@ -2051,17 +2138,9 @@
       current.timeline.classList.add('xpa-native-hidden');
 
       const feeds = Object.fromEntries(names.map(name => {
-        const frame = element('iframe', 'xpa-loader');
-        frame.name = 'xplus-feed:' + name;
-        frame.title = 'X Plus ' + name + ' loader';
-        frame.setAttribute('aria-hidden', 'true');
-        frame.tabIndex = -1;
-        frame.inert = true;
         const url = new URL('/' + current.handle + (name === 'reposts' ? '/reposts' : ''), location.origin);
-        url.searchParams.set('xplus-feed', name);
-        frame.src = url.href;
         return [name, {
-          frame, ready: false, oldest: Infinity, done: false, waiting: true,
+          url, ready: false, oldest: Infinity, done: false, waiting: true,
           fromSsr: false, pending: new Map(), seenCursors: new Set(), relaySeen: new Set(),
           harvestY: 0, resweptAtHeight: 0, readerInit: false, seenOps: [],
           emptyPages: 0, deadline: Date.now() + 20000, domCache: new Map(), hasNativeDom: false,
@@ -2074,18 +2153,42 @@
         handle: current.handle,
         feeds, panel, entries, footer, status, more,
         timeline: current.timeline, rows: new Map(), cards: new Map(), visible: [],
-        failed: false, onScroll,
+        failed: false, tabMode, onScroll,
       };
       view = active;
       more.onclick = () => {
         if (active.failed) {
+          const retryInTabs = tabMode || canUseTabs(active);
           closeView();
-          if (profile) open(profile);
+          if (profile) open(profile, retryInTabs);
         } else loadMore(active);
       };
       for (const [name, feed] of Object.entries(feeds)) {
-        document.body.append(feed.frame);
-        fetchSsrPage(active, name);
+        if (tabMode) {
+          void openFeedTab(active, name, feed.url);
+        } else {
+          const frame = element('iframe', 'xpa-loader');
+          frame.name = 'xplus-feed:' + name;
+          frame.title = 'X Plus ' + name + ' loader';
+          frame.setAttribute('aria-hidden', 'true');
+          frame.tabIndex = -1;
+          frame.inert = true;
+          feed.url.searchParams.set('xplus-feed', name);
+          frame.src = feed.url.href;
+          feed.frame = frame;
+          frame.addEventListener('load', () => {
+            if (view !== active || active.failed || feed.done || feed.readerInit) return;
+            try {
+              void frame.contentWindow?.document;
+            } catch (error) {
+              if (error?.name !== 'SecurityError') return;
+              active.frameBlocked = true;
+              expire(active, feed, 'embedded timeline blocked');
+            }
+          });
+          document.body.append(frame);
+          fetchSsrPage(active, name);
+        }
       }
       active.timer = setInterval(() => tick(active), 280);
       window.addEventListener('scroll', onScroll, { passive: true });
@@ -2107,6 +2210,7 @@
       if (!next) return;
       next.waiting = true;
       next.deadline = Date.now() + 18000;
+      next.nextScroll = 0;
       render(current);
       tick(current);
     }
@@ -2151,34 +2255,39 @@
           .map(([k, f]) => k + ': ' + (f.failDetail || f.diag || f.error || 'timeout'))
           .join(', ')
         : '';
+      const tabsAvailable = canUseTabs(current);
       const label = current.failed
-        ? 'Couldn’t load both timelines in order' + (failInfo ? ' (' + failInfo + ').' : '.')
+        ? tabsAvailable
+          ? 'The embedded timelines were blocked. All can load them in two background tabs.'
+          : 'Couldn’t load both timelines in order' + (failInfo ? ' (' + failInfo + ').' : '.')
         : !ready ? 'Loading posts and reposts…'
         : waiting ? 'Loading more…'
         : done && !current.rows.size ? 'No posts or reposts to show.'
         : '';
       if (current.status.textContent !== label) current.status.textContent = label;
       current.more.hidden = !current.failed && (waiting || done || !ready);
-      current.more.textContent = current.failed ? 'Retry' : 'Load more';
+      current.more.textContent = current.failed ? (tabsAvailable ? 'Open timeline tabs' : 'Retry') : 'Load more';
       current.footer.hidden = done && !current.failed && current.rows.size > 0;
+    }
+
+    function receivePage(current, name, page) {
+      if (view !== current || current.failed || page?.feed !== name) return;
+      const feed = current.feeds[name];
+      if (page?.type === 'xplus:profile-diag') {
+        feed.readerInit = true;
+        if (Array.isArray(page.ops)) feed.seenOps = page.ops;
+      } else if (page?.type === 'xplus:profile-page') {
+        feed.readerInit = true;
+        consumePage(current, name, page);
+      }
     }
 
     window.addEventListener('message', event => {
       const current = view;
       const page = event.data;
-      if (!current || event.origin !== location.origin) return;
-      if (page?.type === 'xplus:profile-diag') {
-        const feed = current.feeds[page.feed];
-        if (!feed || (event.source !== feed.frame?.contentWindow && event.source !== feed.frame?.contentWindow?.wrappedJSObject)) return;
-        feed.readerInit = true;
-        if (Array.isArray(page.ops)) feed.seenOps = page.ops;
-        return;
-      }
-      if (page?.type !== 'xplus:profile-page') return;
-      const feed = current.feeds[page.feed];
-      if (!feed || (event.source !== feed.frame?.contentWindow && event.source !== feed.frame?.contentWindow?.wrappedJSObject)) return;
-      feed.readerInit = true;
-      consumePage(current, page.feed, page);
+      if (!current || current.tabMode || event.origin !== location.origin || !names.includes(page?.feed)) return;
+      const win = current.feeds[page.feed].frame?.contentWindow;
+      if (win && (event.source === win || event.source === win.wrappedJSObject)) receivePage(current, page.feed, page);
     });
 
     document.addEventListener('click', event => {
@@ -2189,7 +2298,9 @@
     if (typeof onNavigate === 'function') {
       window.addEventListener('hashchange', onNavigate);
       window.addEventListener('popstate', onNavigate);
+      window.addEventListener('pageshow', onNavigate);
     }
+    window.addEventListener('pagehide', closeView);
 
     return {
       sync(openByDefault) {
