@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.3
+// @version      4.0.4
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1397,7 +1397,16 @@
       .xpa-tab:not(:has([data-tab-underline]))::after { content:""; position:absolute; bottom:0; left:50%; width:26px;
         height:4px; border-radius:4px; transform:translateX(-50%); }
       .xpa-tab:not(:has([data-tab-underline]))[aria-selected="true"]::after { background:#1d9bf0; }
-      .xpa-native-tab [data-tab-underline] { visibility:hidden !important; }
+      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) [data-tab-underline],
+      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) .xpa-native-tab > :last-child {
+        visibility:hidden !important; opacity:0 !important;
+      }
+      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) {
+        opacity:.65; color:var(--x-fg-secondary, inherit) !important;
+      }
+      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) svg {
+        opacity:0 !important;
+      }
       .xpa-native-hidden { display:none !important; }
       .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
         opacity:0; pointer-events:none; border:0; z-index:-1; }
@@ -1501,6 +1510,7 @@
       if (item.feed === 'reposts') {
         clone.dataset.xpaRepostedAt = formatDate(item.time).full;
       }
+      for (const el of clone.querySelectorAll('script, noscript')) el.remove();
       for (const el of [clone, ...clone.querySelectorAll('[id]')]) el.removeAttribute('id');
       for (const img of clone.querySelectorAll('img')) {
         if (img.style.opacity === '0') img.style.opacity = '';
@@ -1623,14 +1633,24 @@
     function fetchSsrPage(current, feedName) {
       if (typeof window.fetch !== 'function') return;
       const pathUrl = '/' + current.handle + (feedName === 'reposts' ? '/reposts' : '');
-      window.fetch(pathUrl, { credentials: 'include' })
-        .then(r => (r?.ok ? r.text() : ''))
+      const feed = current.feeds[feedName];
+      window.fetch(pathUrl, { credentials: 'include', headers: { Accept: 'text/html' } })
+        .then(r => {
+          if (!r?.ok) {
+            if (feed) feed.diag = 'ssr-http-' + (r?.status ?? 'err');
+            return '';
+          }
+          return r.text();
+        })
         .then(html => {
           if (!html || view !== current || current.feeds[feedName]?.ready) return;
           const page = extractSsrTimeline(html, feedName);
-          if (page) consumePage(current, feedName, page);
+          if (page) consumePage(current, feedName, { ...page, fromSsr: true });
+          else if (feed) feed.diag = 'ssr-no-timeline';
         })
-        .catch(() => {});
+        .catch(err => {
+          if (feed) feed.diag = 'ssr-' + (err?.name || 'err');
+        });
     }
 
     function getProfile() {
@@ -1646,8 +1666,11 @@
           (node.getAttribute('role') === 'tab' || node.querySelector?.('[role="tab"]')) && node !== tab && node !== tabRoot
         );
         const main = list.closest('main');
-        const timeline = main?.querySelector('[id^="urt:profile:"]')?.closest('section')
-          ?? main?.querySelector('[data-testid="primaryColumn"] article')?.closest('section');
+        const timeline = [...(main?.querySelectorAll('[id^="urt:"]') ?? [])]
+            .find(el => !el.closest('#xpa-profile'))?.closest('section:not(#xpa-profile)')
+          ?? [...(main?.querySelectorAll('article') ?? [])]
+            .find(el => !el.closest('#xpa-profile'))?.closest('section:not(#xpa-profile)')
+          ?? [...(main?.querySelectorAll('section:not(#xpa-profile)') ?? [])].find(s => !s.contains(list));
         if (first) return { handle: route[1], key: route[1].toLowerCase(), subtab: route[2], list, first, timeline };
       }
       return null;
@@ -1660,22 +1683,30 @@
         node.setAttribute('data-active', '');
         delete node.dataset.xpaHadActive;
       }
-      if (node.getAttribute('aria-selected') === 'false') node.setAttribute('aria-selected', 'true');
+      if (node.dataset.xpaHadSelected === '1') {
+        node.setAttribute('aria-selected', 'true');
+        delete node.dataset.xpaHadSelected;
+      }
     }
 
     function selection(active) {
       if (!nav || !tab) return;
-      const selected = nav.querySelector('.xpa-native-tab');
-      if (!active && selected) restoreNative(selected);
-      const native = active && nav.querySelector('[role="tab"]:not(.xpa-tab)[aria-selected="true"]');
-      if (native) {
-        if (selected && selected !== native) restoreNative(selected);
-        native.classList.add('xpa-native-tab');
-        if (native.hasAttribute('data-active')) {
-          native.dataset.xpaHadActive = '1';
-          native.removeAttribute('data-active');
+      if (!active) {
+        for (const node of nav.querySelectorAll('.xpa-native-tab')) restoreNative(node);
+      } else {
+        for (const native of nav.querySelectorAll('[role="tab"]:not(.xpa-tab)')) {
+          if (native.getAttribute('aria-selected') === 'true' || native.hasAttribute('data-active')) {
+            native.classList.add('xpa-native-tab');
+            if (native.hasAttribute('data-active')) {
+              native.dataset.xpaHadActive = '1';
+              native.removeAttribute('data-active');
+            }
+            if (native.getAttribute('aria-selected') === 'true') {
+              native.dataset.xpaHadSelected = '1';
+              native.setAttribute('aria-selected', 'false');
+            }
+          }
         }
-        native.setAttribute('aria-selected', 'false');
       }
       const value = String(active);
       if (tab.getAttribute('aria-selected') !== value) tab.setAttribute('aria-selected', value);
@@ -1708,17 +1739,36 @@
       closeView();
     }
 
-    function expire(current, feed) {
+    function expire(current, feed, reason = 'timeout') {
       feed.waiting = false;
+      feed.error = reason;
       current.failed = true;
+      console.warn('[X Plus] All tab failed:', Object.fromEntries(
+        Object.entries(current.feeds).map(([k, f]) => [k, { ready: f.ready, done: f.done, diag: f.diag, error: f.error }])
+      ));
       render(current);
     }
 
     function consumePage(current, feedName, page) {
       const feed = current.feeds[feedName];
       if (!feed || !Array.isArray(page.entries)) return;
-      if (feed.done || (page.knownCursor && (page.cursor ?? null) !== (feed.bottom ?? null))) return;
-      if (feed.ready && !page.knownCursor && !feed.waiting) return;
+      const isInitial = (page.cursor ?? null) === null;
+      if (page.fromSsr && feed.ready) return;
+
+      // X salts pagination cursors per request; when the hidden iframe finishes hydrating its own
+      // page 1 after fast SSR HTML, adopt the iframe's bottom cursor so page 2+ from it matches.
+      const resyncFromFrame = !page.fromSsr && isInitial && feed.fromSsr;
+      if (!resyncFromFrame) {
+        if (feed.done) return;
+        if (page.knownCursor && (page.cursor ?? null) !== (feed.bottom ?? null)) {
+          const key = page.cursor ?? '__initial__';
+          if (!page.fromSsr && page.cursor && !feed.seenCursors.has(key)) {
+            feed.pending.set(page.cursor, page);
+          }
+          return;
+        }
+        if (feed.ready && !page.knownCursor && !feed.waiting) return;
+      }
 
       let added = 0;
       for (const item of page.entries) {
@@ -1735,12 +1785,28 @@
       const hadOldest = Number.isSafeInteger(page.oldest);
       feed.oldest = hadOldest ? Math.min(feed.oldest, page.oldest) : feed.oldest;
       feed.bottom = typeof page.bottom === 'string' && page.bottom ? page.bottom : null;
-      feed.emptyPages = added === 0 && !hadOldest ? feed.emptyPages + 1 : 0;
-      const endedOnEmpty = added === 0 && !hadOldest && (previousBottom === feed.bottom || feed.emptyPages >= 2);
-      feed.done = page.done === true || !feed.bottom || endedOnEmpty;
-      feed.waiting = false;
-      feed.ready = true;
-      if (!feed.done && previousBottom === feed.bottom) current.failed = true;
+      if (page.fromSsr) feed.fromSsr = true;
+      else if (isInitial) feed.fromSsr = false;
+      if (!page.fromSsr && page.knownCursor) feed.seenCursors.add(page.cursor ?? '__initial__');
+
+      if (!resyncFromFrame) {
+        feed.emptyPages = added === 0 && !hadOldest ? feed.emptyPages + 1 : 0;
+        const endedOnEmpty = added === 0 && !hadOldest && (previousBottom === feed.bottom || feed.emptyPages >= 2);
+        feed.done = page.done === true || !feed.bottom || endedOnEmpty;
+        feed.waiting = false;
+        feed.ready = true;
+        if (!feed.done && previousBottom === feed.bottom) current.failed = true;
+      } else {
+        feed.done = page.done === true || !feed.bottom;
+        if (feed.done) feed.waiting = false;
+      }
+
+      if (!feed.done && feed.bottom && feed.pending.has(feed.bottom)) {
+        const next = feed.pending.get(feed.bottom);
+        feed.pending.delete(feed.bottom);
+        consumePage(current, feedName, next);
+        return;
+      }
       render(current);
       if (shouldLoadMore(current)) loadMore(current);
     }
@@ -1752,37 +1818,45 @@
           feed.hasNativeDom = true;
           harvested = true;
         }
+        if (!feed.done && (feed.waiting || feed.fromSsr || !feed.ready)) {
+          // Read the same-origin iframe's Relay store directly so page 1 cursor resync and
+          // page 2+ pagination work even if postMessage is delayed or blocked.
+          try {
+            const doc = feed.frame.contentDocument;
+            if (doc) {
+              for (const page of readRelayFeed(doc, name, current.handle, feed.relaySeen)) {
+                consumePage(current, name, page);
+              }
+            }
+          } catch {}
+        }
         if (feed.waiting) {
           if (Date.now() > feed.deadline) {
             expire(current, feed);
             continue;
           }
-          // Fallback for same-origin iframe Relay reading even if the iframe reader didn't post yet.
-          try {
-            const doc = feed.frame.contentDocument;
-            if (doc) {
-              for (const page of readRelayFeed(doc, name, current.handle)) {
-                consumePage(current, name, page);
-              }
-            }
-          } catch {}
           if (!feed.waiting || !feed.ready || current.failed) continue;
           try {
             const win = feed.frame.contentWindow;
-            const scrolling = win.document.scrollingElement;
+            const scrolling = win?.document?.scrollingElement;
             if (scrolling) {
-              if (feed.hasNativeDom && win.scrollY + win.innerHeight < scrolling.scrollHeight - 4) {
-                const step = Math.max(450, Math.floor((win.innerHeight || 800) * 0.75));
-                win.scrollTo(0, Math.min(scrolling.scrollHeight, win.scrollY + step));
+              const vh = win.innerHeight || 800;
+              const maxY = Math.max(0, scrolling.scrollHeight - vh);
+              if (feed.hasNativeDom && win.scrollY < maxY - 4) {
+                const step = Math.max(380, Math.floor(vh * 0.65));
+                const nextY = Math.min(maxY, win.scrollY + step);
+                win.scrollTo(0, nextY);
+                feed.harvestY = Math.max(feed.harvestY, nextY);
               } else {
-                if (win.scrollY + win.innerHeight >= scrolling.scrollHeight - 4 && scrolling.scrollHeight > win.innerHeight) {
-                  win.scrollTo(0, Math.max(0, scrolling.scrollHeight - win.innerHeight - 120));
+                if (win.scrollY >= maxY - 4 && maxY > 0) {
+                  win.scrollTo(0, Math.max(0, maxY - 120));
                 }
                 win.scrollTo(0, scrolling.scrollHeight);
               }
             }
-          } catch {
-            expire(current, feed);
+          } catch (err) {
+            // Iframe may still be navigating; record diagnostic and let deadline expire if it persists.
+            feed.diag = 'frame-' + (err?.name || 'err');
           }
         } else if (feed.ready && feed.hasNativeDom && !current.failed) {
           // Step-scroll through unharvested visible items so X's virtualizer mounts their real HTML.
@@ -1791,10 +1865,21 @@
             try {
               const win = feed.frame.contentWindow;
               const scrolling = win.document.scrollingElement;
-              const maxSafe = scrolling ? Math.max(0, scrolling.scrollHeight - (win.innerHeight || 800) - 450) : 0;
-              if (scrolling && win.scrollY < maxSafe) {
-                const step = Math.max(450, Math.floor((win.innerHeight || 800) * 0.75));
-                win.scrollTo(0, Math.min(maxSafe, win.scrollY + step));
+              const vh = win.innerHeight || 800;
+              const maxSafe = scrolling ? Math.max(0, scrolling.scrollHeight - vh) : 0;
+              if (scrolling) {
+                if (win.scrollY < maxSafe - 4) {
+                  const step = Math.max(380, Math.floor(vh * 0.65));
+                  const base = win.scrollY > feed.harvestY + vh ? feed.harvestY : win.scrollY;
+                  const nextY = Math.min(maxSafe, base + step);
+                  win.scrollTo(0, nextY);
+                  feed.harvestY = Math.max(feed.harvestY, nextY);
+                } else if (feed.resweptAtHeight !== scrolling.scrollHeight) {
+                  // One clean resweep from the top if any items were skipped during an earlier page jump.
+                  feed.resweptAtHeight = scrolling.scrollHeight;
+                  feed.harvestY = 0;
+                  win.scrollTo(0, 0);
+                }
               }
             } catch {}
           }
@@ -1812,7 +1897,7 @@
     }
 
     function open(current) {
-      if (!current?.timeline || view) return;
+      if (!current?.timeline?.isConnected || view) return;
       const panel = element('section', 'xpa-profile');
       panel.id = 'xpa-profile';
       panel.setAttribute('aria-label', 'All posts and reposts');
@@ -1845,6 +1930,8 @@
         frame.src = url.href;
         return [name, {
           frame, ready: false, oldest: Infinity, done: false, waiting: true,
+          fromSsr: false, pending: new Map(), seenCursors: new Set(), relaySeen: new Set(),
+          harvestY: 0, resweptAtHeight: 0,
           emptyPages: 0, deadline: Date.now() + 20000, domCache: new Map(), hasNativeDom: false,
         }];
       }));
@@ -1926,7 +2013,14 @@
         }
       }
 
-      const label = current.failed ? 'Couldn’t load both timelines in order.'
+      const failInfo = current.failed
+        ? Object.entries(current.feeds)
+          .filter(([, f]) => f.error || !f.ready)
+          .map(([k, f]) => k + ': ' + (f.diag || f.error || 'timeout'))
+          .join(', ')
+        : '';
+      const label = current.failed
+        ? 'Couldn’t load both timelines in order' + (failInfo ? ' (' + failInfo + ').' : '.')
         : !ready ? 'Loading posts and reposts…'
         : waiting ? 'Loading more…'
         : done && !current.rows.size ? 'No posts or reposts to show.'
@@ -1942,7 +2036,7 @@
       const page = event.data;
       if (!current || event.origin !== location.origin || page?.type !== 'xplus:profile-page') return;
       const feed = current.feeds[page.feed];
-      if (!feed || event.source !== feed.frame?.contentWindow) return;
+      if (!feed || (event.source !== feed.frame?.contentWindow && event.source !== feed.frame?.contentWindow?.wrappedJSObject)) return;
       consumePage(current, page.feed, page);
     });
 
@@ -2011,13 +2105,18 @@
             event.stopPropagation();
             dismissed = null;
             if (location.hash !== hash) moveHash(hash);
-            open(profile);
+            const fresh = getProfile();
+            if (fresh) {
+              profile = fresh;
+              if (view && (!view.panel.isConnected || view.timeline !== fresh.timeline)) closeView();
+              open(fresh);
+            }
           });
           current.first.before(tabRoot);
         }
 
         const active = location.hash === hash || (openByDefault && !current.subtab && dismissed !== current.key);
-        if (view && (!active || view.timeline !== current.timeline)) closeView();
+        if (view && (!active || !view.panel.isConnected || !view.timeline.isConnected || view.timeline !== current.timeline)) closeView();
         if (active && current.timeline) open(current);
         selection(!!view);
       },
@@ -2066,7 +2165,7 @@
     })) schedule();
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
-    attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label'],
+    attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label', 'data-active', 'aria-selected'],
   });
   function nativeFlags() {
     // Windows draws flags as two grey letters; a colored pixel means the system font has real flags.
