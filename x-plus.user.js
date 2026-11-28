@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.0
+// @version      4.0.1
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -20,6 +20,143 @@
   'use strict';
 
   // @@READER_START@@
+  function readRelayFeed(doc, feed, screenName, seenCursors) {
+    const operation = feed === 'posts' ? 'UserOriginalsTimeline' : 'UserRepostsTimeline';
+    const start = doc?.querySelector?.('article, [id^="urt:profile:"], main') || doc?.body;
+    if (!start) return [];
+    const fiberKey = Object.keys(start).find(k => k.startsWith('__reactFiber'));
+    if (!fiberKey) return [];
+    let source = null;
+    for (let fiber = start[fiberKey]; fiber; fiber = fiber.return) {
+      const env = fiber.memoizedProps?.value?.environment ?? fiber.memoizedProps?.environment;
+      if (env && typeof env.getStore === 'function') {
+        source = env.getStore().getSource();
+        break;
+      }
+    }
+    if (!source) return [];
+
+    const deref = value => {
+      if (!value) return null;
+      if (typeof value === 'string') return source.get(value) ?? null;
+      if (typeof value === 'object' && typeof value.__ref === 'string') return source.get(value.__ref) ?? null;
+      return value;
+    };
+    const derefList = value => Array.isArray(value?.__refs)
+      ? value.__refs.map(id => source.get(id)).filter(Boolean)
+      : Array.isArray(value) ? value.map(deref).filter(Boolean) : [];
+    const unwrapTweet = ref => {
+      const node = deref(ref);
+      return node?.tweet ? deref(node.tweet) : node;
+    };
+
+    const ids = typeof source.getRecordIDs === 'function'
+      ? source.getRecordIDs()
+      : Object.keys(source.toJSON?.() || {});
+    const prefix = 'urt:server:TimelineTimeline:' + operation + '{';
+    const pages = [];
+
+    for (const id of ids) {
+      if (!id.startsWith(prefix)) continue;
+      const openBrace = id.indexOf('{');
+      const closeBrace = id.lastIndexOf('}');
+      if (openBrace < 0 || closeBrace < 0) continue;
+      let vars;
+      try {
+        vars = JSON.parse(id.slice(openBrace, closeBrace + 1));
+      } catch {
+        continue;
+      }
+      if (vars.sortByMostLiked || (vars.screenName ?? '').toLowerCase() !== screenName.toLowerCase()) continue;
+      const cursor = vars.cursor || null;
+      const cursorKey = cursor ?? '__initial__';
+      if (seenCursors?.has(cursorKey)) continue;
+
+      const timeline = source.get(id);
+      const instructions = derefList(timeline?.instructions);
+      if (!instructions.length) continue;
+
+      let bottom = null;
+      let done = false;
+      let oldest = null;
+      const entries = [];
+
+      for (const instruction of instructions) {
+        const kind = instruction.__typename ?? instruction.type;
+        if (kind === 'TimelineTerminateTimeline' && /bottom/i.test(instruction.direction)) done = true;
+        const batch = kind === 'TimelineAddEntries' ? derefList(instruction.entries)
+          : kind === 'TimelineReplaceEntry' ? [deref(instruction.entry)].filter(Boolean) : [];
+        for (const entry of batch) {
+          const entryId = entry.entry_id ?? entry.entryId ?? '';
+          const content = deref(entry.content);
+          if (!content) continue;
+          if (/^bottom$/i.test(content.cursor_type ?? content.cursorType)) bottom = content.value ?? null;
+          const itemContent = deref(content.content ?? content.itemContent);
+          if (!itemContent || /^promoted-/i.test(entryId) || itemContent.promotedMetadata || itemContent.promoted_metadata) continue;
+          const tweetResults = deref(itemContent.tweet_results);
+          const result = unwrapTweet(tweetResults?.result);
+          if (!result) continue;
+          const details = deref(result.details);
+          const legacy = deref(result.legacy);
+          const time = Number(details?.created_at_ms ?? Date.parse(legacy?.created_at));
+          const eventId = result.rest_id ?? entryId.match(/^tweet-(\d+)$/)?.[1];
+          if (typeof eventId !== 'string' || !/^\d+$/.test(eventId) || !Number.isSafeInteger(time) || time <= 0) continue;
+          oldest = oldest === null ? time : Math.min(oldest, time);
+
+          const retweeted = feed === 'reposts'
+            ? deref(legacy?.retweeted_status_results ?? result.retweeted_status_results)
+            : null;
+          const original = feed === 'reposts' ? unwrapTweet(retweeted?.result) : result;
+          if (!original) continue;
+          const origDetails = deref(original.details);
+          const origLegacy = deref(original.legacy);
+          const origCore = deref(original.core);
+          const userResults = deref(origCore?.user_results);
+          const author = deref(userResults?.result);
+          const authorCore = deref(author?.core);
+          const authorLegacy = deref(author?.legacy);
+          const handle = authorCore?.screen_name ?? authorLegacy?.screen_name;
+          const name = authorCore?.name ?? authorLegacy?.name;
+          const postId = original.rest_id ?? origLegacy?.id_str;
+          if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) continue;
+
+          const postTimeRaw = Number(origDetails?.created_at_ms ?? Date.parse(origLegacy?.created_at));
+          const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
+          const noteTweet = deref(deref(deref(original.note_tweet)?.note_tweet_results)?.result);
+          const text = noteTweet?.text ?? origDetails?.full_text ?? origLegacy?.full_text ?? '';
+          const avatar = deref(author?.avatar)?.image_url ?? authorLegacy?.profile_image_url_https;
+
+          const mediaList = derefList(original.media_entities2);
+          const media0 = mediaList[0];
+          const mediaInfo = deref(media0?.media_info);
+          let media = mediaInfo?.original_img_url ?? deref(mediaInfo?.preview_image)?.url ?? media0?.media_url_https;
+          if (!media) {
+            const legacyMedia = derefList(deref(origLegacy?.extended_entities)?.media);
+            media = legacyMedia[0]?.media_url_https;
+          }
+          if (!media) {
+            const bindings = derefList(deref(deref(original.card)?.legacy)?.binding_values);
+            for (const key of ['thumbnail_image_large', 'summary_photo_image_large', 'thumbnail_image', 'summary_photo_image', 'photo_image_full_size', 'player_image']) {
+              const match = bindings.find(b => b?.key === key);
+              const url = deref(deref(match?.value)?.image_value)?.url;
+              if (typeof url === 'string') { media = url; break; }
+            }
+          }
+          const counts = deref(original.counts) ?? origLegacy ?? {};
+          entries.push({
+            eventId, time, postTime, postId, handle, name: name ?? handle,
+            text, avatar, media,
+            counts: [counts.reply_count, counts.retweet_count, counts.favorite_count],
+          });
+        }
+      }
+
+      seenCursors?.add(cursorKey);
+      pages.push({ cursor, knownCursor: true, entries, oldest, bottom, done });
+    }
+    return pages;
+  }
+
   function runProfileReader(pageWindow) {
     if (pageWindow === pageWindow.parent) return false;
     const route = pageWindow.location.pathname.match(/^\/([A-Za-z0-9_]{1,15})(\/reposts)?\/?$/);
@@ -33,6 +170,7 @@
 
     const operation = feed === 'posts' ? 'UserOriginalsTimeline' : 'UserRepostsTimeline';
     const timelineKey = feed === 'posts' ? 'profile_user_originals_timeline' : 'profile_user_reposts_timeline';
+    const seenCursors = new Set();
 
     function requestInfo(address) {
       try {
@@ -122,11 +260,24 @@
       return { entries, oldest, bottom, done };
     }
 
+    function emit(page) {
+      const key = page.knownCursor ? (page.cursor ?? '__initial__') : null;
+      if (key && seenCursors.has(key)) return;
+      if (key) seenCursors.add(key);
+      pageWindow.parent.postMessage({ type: 'xplus:profile-page', feed, ...page }, pageWindow.location.origin);
+    }
+
     function report(address, payload) {
       const request = requestInfo(address);
       if (!request) return;
       const page = readPage(payload);
-      if (page) pageWindow.parent.postMessage({ type: 'xplus:profile-page', feed, ...request, ...page }, pageWindow.location.origin);
+      if (page) emit({ ...request, ...page });
+    }
+
+    function pollRelay() {
+      try {
+        for (const page of readRelayFeed(pageWindow.document, feed, route[1])) emit(page);
+      } catch {}
     }
 
     const nativeFetch = pageWindow.fetch;
@@ -158,6 +309,11 @@
         return send.apply(this, args);
       };
     }
+
+    // X's streaming SSR hydrates page 1 directly into Relay without a client fetch.
+    pageWindow.addEventListener('DOMContentLoaded', pollRelay, { once: true });
+    pageWindow.addEventListener('load', pollRelay, { once: true });
+    pageWindow.setInterval(pollRelay, 350);
     return true;
   }
   // @@READER_END@@
@@ -1045,10 +1201,10 @@
 
     GM_addStyle(`
       .xpa-tab { position:relative; text-decoration:none; }
-      .xpa-tab::after { content:""; position:absolute; bottom:0; left:50%; width:26px;
+      .xpa-tab:not(:has([data-tab-underline]))::after { content:""; position:absolute; bottom:0; left:50%; width:26px;
         height:4px; border-radius:4px; transform:translateX(-50%); }
-      .xpa-tab[aria-selected="true"]::after { background:#1d9bf0; }
-      .xpa-native-tab > :last-child { display:none !important; }
+      .xpa-tab:not(:has([data-tab-underline]))[aria-selected="true"]::after { background:#1d9bf0; }
+      .xpa-native-tab [data-tab-underline] { visibility:hidden !important; }
       .xpa-native-hidden { display:none !important; }
       .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
         opacity:0; pointer-events:none; border:0; z-index:-1; }
@@ -1208,14 +1364,54 @@
       render(current);
     }
 
+    function consumePage(current, feedName, page) {
+      const feed = current.feeds[feedName];
+      if (!feed || !Array.isArray(page.entries)) return;
+      if (feed.done || (page.knownCursor && (page.cursor ?? null) !== (feed.bottom ?? null))) return;
+      if (feed.ready && !page.knownCursor && !feed.waiting) return;
+
+      let added = 0;
+      for (const item of page.entries) {
+        if (!Number.isSafeInteger(item?.time) || item.time <= 0 || item.time > 8.64e15
+          || typeof item.eventId !== 'string' || !/^\d+$/.test(item.eventId)
+          || !/^\d+$/.test(item.postId ?? '') || !/^[A-Za-z0-9_]{1,15}$/.test(item.handle ?? '')) continue;
+        const key = feedName + ':' + item.eventId;
+        if (!current.rows.has(key)) {
+          current.rows.set(key, { ...item, feed: feedName });
+          added++;
+        }
+      }
+      const previousBottom = feed.bottom;
+      const hadOldest = Number.isSafeInteger(page.oldest);
+      feed.oldest = hadOldest ? Math.min(feed.oldest, page.oldest) : feed.oldest;
+      feed.bottom = typeof page.bottom === 'string' && page.bottom ? page.bottom : null;
+      feed.emptyPages = added === 0 && !hadOldest ? feed.emptyPages + 1 : 0;
+      const endedOnEmpty = added === 0 && !hadOldest && (previousBottom === feed.bottom || feed.emptyPages >= 2);
+      feed.done = page.done === true || !feed.bottom || endedOnEmpty;
+      feed.waiting = false;
+      feed.ready = true;
+      if (!feed.done && previousBottom === feed.bottom) current.failed = true;
+      render(current);
+      if (shouldLoadMore(current)) loadMore(current);
+    }
+
     function tick(current) {
-      for (const feed of Object.values(current.feeds)) {
+      for (const [name, feed] of Object.entries(current.feeds)) {
         if (!feed.waiting) continue;
         if (Date.now() > feed.deadline) {
           expire(current, feed);
           continue;
         }
-        if (!feed.ready || current.failed) continue;
+        // Fallback for same-origin iframe Relay reading even if the iframe reader didn't post yet.
+        try {
+          const doc = feed.frame.contentDocument;
+          if (doc) {
+            for (const page of readRelayFeed(doc, name, current.handle)) {
+              consumePage(current, name, page);
+            }
+          }
+        } catch {}
+        if (!feed.waiting || !feed.ready || current.failed) continue;
         try {
           const win = feed.frame.contentWindow;
           const scrolling = win.document.scrollingElement;
@@ -1347,33 +1543,8 @@
       const page = event.data;
       if (!current || event.origin !== location.origin || page?.type !== 'xplus:profile-page') return;
       const feed = current.feeds[page.feed];
-      if (!feed || event.source !== feed.frame?.contentWindow || !Array.isArray(page.entries)) return;
-      if (feed.done || (page.knownCursor && (page.cursor ?? null) !== (feed.bottom ?? null))) return;
-      if (feed.ready && !page.knownCursor && !feed.waiting) return;
-
-      let added = 0;
-      for (const item of page.entries) {
-        if (!Number.isSafeInteger(item?.time) || item.time <= 0 || item.time > 8.64e15
-          || typeof item.eventId !== 'string' || !/^\d+$/.test(item.eventId)
-          || !/^\d+$/.test(item.postId ?? '') || !/^[A-Za-z0-9_]{1,15}$/.test(item.handle ?? '')) continue;
-        const key = page.feed + ':' + item.eventId;
-        if (!current.rows.has(key)) {
-          current.rows.set(key, { ...item, feed: page.feed });
-          added++;
-        }
-      }
-      const previousBottom = feed.bottom;
-      const hadOldest = Number.isSafeInteger(page.oldest);
-      feed.oldest = hadOldest ? Math.min(feed.oldest, page.oldest) : feed.oldest;
-      feed.bottom = typeof page.bottom === 'string' && page.bottom ? page.bottom : null;
-      feed.emptyPages = added === 0 && !hadOldest ? feed.emptyPages + 1 : 0;
-      const endedOnEmpty = added === 0 && !hadOldest && (previousBottom === feed.bottom || feed.emptyPages >= 2);
-      feed.done = page.done === true || !feed.bottom || endedOnEmpty;
-      feed.waiting = false;
-      feed.ready = true;
-      if (!feed.done && previousBottom === feed.bottom) current.failed = true;
-      render(current);
-      if (shouldLoadMore(current)) loadMore(current);
+      if (!feed || event.source !== feed.frame?.contentWindow) return;
+      consumePage(current, page.feed, page);
     });
 
     document.addEventListener('click', event => {
@@ -1402,11 +1573,30 @@
           selection(false);
           tab?.remove();
           nav = current.list;
-          const firstTab = current.first.getAttribute('role') === 'tab' ? current.first : current.first.querySelector('[role="tab"]');
-          tab = element('a', (firstTab?.className || '') + ' xpa-tab', 'All');
+          // Clone a sibling link tab (e.g. Replies/Reposts, without Posts' dropdown chevron)
+          // so All inherits X's exact height, typography, spacing, and active underline.
+          const template = current.list.querySelector('a[role="tab"]:not(.xpa-tab)')
+            ?? (current.first.getAttribute('role') === 'tab' ? current.first : current.first.querySelector('[role="tab"]'));
+          if (template && template.tagName === 'A') {
+            tab = template.cloneNode(true);
+            tab.removeAttribute('id');
+            tab.removeAttribute('data-active');
+            tab.removeAttribute('data-composite-item-active');
+            tab.classList.remove('xpa-native-tab');
+            tab.classList.add('xpa-tab');
+            const walker = document.createTreeWalker(tab, NodeFilter.SHOW_TEXT);
+            const textNodes = [];
+            while (walker.nextNode()) if (walker.currentNode.textContent.trim()) textNodes.push(walker.currentNode);
+            for (const node of textNodes) node.textContent = 'All';
+            if (!textNodes.length) tab.textContent = 'All';
+          } else {
+            tab = element('a', (template?.className || '') + ' xpa-tab', 'All');
+          }
           tab.href = '/' + current.handle + hash;
           tab.setAttribute('role', 'tab');
+          tab.setAttribute('aria-selected', 'false');
           tab.setAttribute('aria-controls', 'xpa-profile');
+          tab.tabIndex = 0;
           tab.addEventListener('click', event => {
             if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
             event.preventDefault();
