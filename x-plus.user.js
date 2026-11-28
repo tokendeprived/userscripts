@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      3.0.0
-// @description  Fixes and tweaks for X: compact media for chosen accounts, and country flag emoji on Windows.
+// @version      4.0.0
+// @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_getValue
@@ -10,14 +10,162 @@
 // @grant        GM_addStyle
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      cdn.jsdelivr.net
-// @run-at       document-idle
+// @run-at       document-start
 // @updateURL    https://raw.githubusercontent.com/tokendeprived/userscripts/main/x-plus.user.js
 // @downloadURL  https://raw.githubusercontent.com/tokendeprived/userscripts/main/x-plus.user.js
 // ==/UserScript==
 (() => {
   'use strict';
 
+  // @@READER_START@@
+  function runProfileReader(pageWindow) {
+    if (pageWindow === pageWindow.parent) return false;
+    const route = pageWindow.location.pathname.match(/^\/([A-Za-z0-9_]{1,15})(\/reposts)?\/?$/);
+    const feed = new URLSearchParams(pageWindow.location.search).get('xplus-feed');
+    if (!route || feed !== (route[2] ? 'reposts' : 'posts')) return true;
+    try {
+      if (pageWindow.parent.location.origin !== pageWindow.location.origin) return true;
+    } catch {
+      return true;
+    }
+
+    const operation = feed === 'posts' ? 'UserOriginalsTimeline' : 'UserRepostsTimeline';
+    const timelineKey = feed === 'posts' ? 'profile_user_originals_timeline' : 'profile_user_reposts_timeline';
+
+    function requestInfo(address) {
+      try {
+        const url = new URL(address, pageWindow.location.href);
+        if (!/^https:\/\/(?:api\.)?(?:x|twitter)\.com$/.test(url.origin)
+          || !url.pathname.endsWith('/' + operation)) return null;
+        const variables = JSON.parse(url.searchParams.get('variables') || '{}');
+        if (variables.sortByMostLiked || (variables.screenName ?? route[1]).toLowerCase() !== route[1].toLowerCase()) return null;
+        return { cursor: variables.cursor || null, knownCursor: url.searchParams.has('variables') };
+      } catch {
+        return null;
+      }
+    }
+
+    function unpack(result) {
+      return result?.tweet ?? result;
+    }
+
+    function cardThumbnail(original) {
+      const values = original?.card?.legacy?.binding_values;
+      if (!Array.isArray(values)) return undefined;
+      for (const key of ['thumbnail_image_large', 'summary_photo_image_large', 'thumbnail_image', 'summary_photo_image', 'photo_image_full_size', 'player_image']) {
+        const match = values.find(entry => entry?.key === key && typeof entry?.value?.image_value?.url === 'string');
+        if (match) return match.value.image_value.url;
+      }
+      return undefined;
+    }
+
+    function entryData(entry) {
+      const entryId = entry.entry_id ?? entry.entryId ?? '';
+      const itemContent = entry.content?.content ?? entry.content?.itemContent;
+      if (/^promoted-/i.test(entryId) || itemContent?.promotedMetadata || itemContent?.promoted_metadata) return null;
+      const result = unpack(itemContent?.tweet_results?.result);
+      if (!result) return null;
+      const time = Number(result.details?.created_at_ms ?? Date.parse(result.legacy?.created_at));
+      const eventId = result.rest_id ?? entryId.match(/^tweet-(\d+)$/)?.[1];
+      const original = feed === 'reposts'
+        ? unpack(result.legacy?.retweeted_status_results?.result ?? result.retweeted_status_results?.result)
+        : result;
+      const author = original?.core?.user_results?.result;
+      const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
+      const name = author?.core?.name ?? author?.legacy?.name;
+      const postId = original?.rest_id ?? original?.legacy?.id_str;
+      const validId = typeof eventId === 'string' && /^\d+$/.test(eventId);
+      // Even an unavailable original can extend the scanned time range.
+      if (!validId || !Number.isSafeInteger(time) || time <= 0) return null;
+      if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return { time };
+      const postTimeRaw = Number(original.details?.created_at_ms ?? Date.parse(original.legacy?.created_at));
+      const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
+      const images = original.media_entities2 ?? original.legacy?.extended_entities?.media ?? [];
+      const media = images[0]?.media_info?.original_img_url ?? images[0]?.media_info?.preview_image?.url
+        ?? images[0]?.media_url_https ?? original.legacy?.extended_entities?.media?.[0]?.media_url_https
+        ?? cardThumbnail(original);
+      const counts = original.counts ?? original.legacy ?? {};
+      return {
+        eventId, time, postTime, postId, handle, name: name ?? handle,
+        text: original.note_tweet?.note_tweet_results?.result?.text
+          ?? original.details?.full_text ?? original.legacy?.full_text ?? '',
+        avatar: author.avatar?.image_url ?? author.legacy?.profile_image_url_https,
+        media,
+        counts: [counts.reply_count, counts.retweet_count, counts.favorite_count],
+      };
+    }
+
+    function readPage(payload) {
+      const user = payload?.data?.user_result_by_screen_name?.result;
+      const instructions = user?.[timelineKey]?.timeline?.instructions;
+      if (!Array.isArray(instructions)) return null;
+      let bottom = null;
+      let done = false;
+      let oldest = null;
+      const entries = [];
+      for (const instruction of instructions) {
+        const kind = instruction.__typename ?? instruction.type;
+        if (kind === 'TimelineTerminateTimeline' && /bottom/i.test(instruction.direction)) done = true;
+        const batch = kind === 'TimelineAddEntries' ? instruction.entries
+          : kind === 'TimelineReplaceEntry' ? [instruction.entry] : [];
+        for (const entry of batch ?? []) {
+          if (!entry) continue;
+          if (/^bottom$/i.test(entry.content?.cursor_type ?? entry.content?.cursorType)) bottom = entry.content.value ?? null;
+          const item = entryData(entry);
+          if (!item) continue;
+          oldest = oldest === null ? item.time : Math.min(oldest, item.time);
+          if (item.postId) entries.push(item);
+        }
+      }
+      return { entries, oldest, bottom, done };
+    }
+
+    function report(address, payload) {
+      const request = requestInfo(address);
+      if (!request) return;
+      const page = readPage(payload);
+      if (page) pageWindow.parent.postMessage({ type: 'xplus:profile-page', feed, ...request, ...page }, pageWindow.location.origin);
+    }
+
+    const nativeFetch = pageWindow.fetch;
+    if (typeof nativeFetch === 'function') {
+      pageWindow.fetch = function (...args) {
+        const pending = nativeFetch.apply(this, args);
+        pending.then(response => {
+          if (response?.ok && requestInfo(response.url)) {
+            response.clone().json().then(payload => report(response.url, payload)).catch(() => {});
+          }
+        }).catch(() => {});
+        return pending;
+      };
+    }
+
+    const send = pageWindow.XMLHttpRequest?.prototype?.send;
+    if (typeof send === 'function') {
+      pageWindow.XMLHttpRequest.prototype.send = function (...args) {
+        this.addEventListener('load', () => {
+          try {
+            if (this.status >= 200 && this.status < 300 && requestInfo(this.responseURL)) {
+              const payload = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
+              report(this.responseURL, payload);
+            }
+          } catch {
+            // A failed or non-JSON response stays with X's own page.
+          }
+        }, { once: true });
+        return send.apply(this, args);
+      };
+    }
+    return true;
+  }
+  // @@READER_END@@
+
+  const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  if (runProfileReader(pageWindow)) return;
+
+  function start() {
   const KEY = 'x-compact-media-v2';
   const POST = 'article[data-testid="tweet"], [data-testid="tweet"], article';
   const QUOTE = '[data-testid="quoteTweet"], [data-testid="quoteTweetContainer"]';
@@ -45,14 +193,13 @@
 
   GM_addStyle(`
     .xcm-hidden { display: none !important; }
-    .xcm-layout {
-      display: flex !important; flex-flow: row wrap !important;
-      column-gap: 12px !important; align-items: flex-start !important;
-    }
-    .xcm-layout > * { flex: 0 1 100%; min-width: 0; }
-    .xcm-layout > .xcm-text { flex: 1 1 260px; overflow-wrap: anywhere; }
+    /* The thumbnail floats into the post's top-right corner: the name row and text sit beside it
+       (so the header buttons end left of it) and longer text flows underneath. */
+    .xcm-layout { display: flow-root !important; }
+    .xcm-layout > .xcm-text { overflow-wrap: anywhere; }
     .xcm-thumbs { display: flex; flex-wrap: wrap; gap: 5px; margin-block: 6px; }
-    .xcm-layout > .xcm-thumbs { flex: 0 0 auto; flex-direction: column; }
+    .xcm-layout > .xcm-thumbs { float: right; flex-direction: column; margin: 2px 0 4px 12px; }
+    .xcm-layout > .xcm-bar { margin-top: 10px !important; }
     .xcm-thumb {
       display: block; box-sizing: border-box; width: min(var(--xcm-size), 35vw);
       padding: 0; border: 1px solid #53647180; border-radius: 8px; overflow: hidden;
@@ -212,9 +359,9 @@
   }
 
   function posts() {
-    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.parentElement?.closest(POST)));
+    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.closest('.xpa-profile') && !post.parentElement?.closest(POST)));
     for (const cell of document.querySelectorAll('[data-testid="cellInnerDiv"]')) {
-      if (!cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
+      if (!cell.closest('.xpa-profile') && !cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
     }
     return visiblePosts;
   }
@@ -257,7 +404,7 @@
     const heading = make('strong', title);
     heading.id = 'xcm-title';
     const dismiss = button('×', () => close(true), 'xcm-panel-button xcm-dismiss');
-    dismiss.setAttribute('aria-label', 'Close media layouts');
+    dismiss.setAttribute('aria-label', 'Close X Plus');
     bar.append(heading, dismiss);
     const panel = make('div', '', 'xcm-panel');
     menu.append(bar, panel);
@@ -337,7 +484,7 @@
   }
 
   function manager(anchor) {
-    const panel = popup(anchor, 'Media layouts');
+    const panel = popup(anchor, 'X Plus');
     const form = make('form', '', 'xcm-account-form');
     const input = make('input');
     input.required = true;
@@ -379,6 +526,32 @@
     };
     flags.append(flagsInput, document.createTextNode('Show country flag emoji'));
     panel.append(flags);
+
+    const suggestions = make('label');
+    const suggestionsInput = make('input');
+    suggestionsInput.type = 'checkbox';
+    suggestionsInput.checked = settings.hideSuggestions === true;
+    suggestionsInput.onchange = () => {
+      settings.hideSuggestions = suggestionsInput.checked;
+      GM_setValue(KEY, settings);
+      schedule();
+    };
+    suggestions.append(suggestionsInput, document.createTextNode('Hide "You might like" and "Who to follow"'));
+    panel.append(suggestions);
+
+    if (profileAll) {
+      const allTab = make('label');
+      const allTabInput = make('input');
+      allTabInput.type = 'checkbox';
+      allTabInput.checked = settings.defaultProfileAll === true;
+      allTabInput.onchange = () => {
+        settings.defaultProfileAll = allTabInput.checked;
+        GM_setValue(KEY, settings);
+        schedule();
+      };
+      allTab.append(allTabInput, document.createTextNode('Open profiles on All tab'));
+      panel.append(allTab);
+    }
 
     const handles = Object.keys(settings.accounts).sort();
     if (!handles.length) {
@@ -423,9 +596,9 @@
     else manager(anchor);
   }
 
-  const ownLaunch = trigger('Media layouts', toggleManager, 'xcm-nav-trigger');
+  const ownLaunch = trigger('X Plus', toggleManager, 'xcm-nav-trigger');
   ownLaunch.id = 'xcm-launch';
-  ownLaunch.append(make('span', 'Media layouts', 'xcm-trigger-label'));
+  ownLaunch.append(make('span', 'X Plus', 'xcm-trigger-label'));
   let launch = ownLaunch, launchRoot = ownLaunch, mirrored = null;
 
   function navTarget(node) {
@@ -491,13 +664,13 @@
     const walker = document.createTreeWalker(tile, NodeFilter.SHOW_TEXT);
     const texts = [];
     while (walker.nextNode()) if (walker.currentNode.textContent.trim()) texts.push(walker.currentNode);
-    texts.forEach((node, index) => index ? node.remove() : node.textContent = 'Media layouts');
+    texts.forEach((node, index) => index ? node.remove() : node.textContent = 'X Plus');
     tile.id = 'xcm-launch';
     tile.classList.add('xcm-mirror');
     tile.setAttribute('role', 'button');
     tile.tabIndex = 0;
-    tile.title = 'Media layouts';
-    tile.setAttribute('aria-label', 'Media layouts');
+    tile.title = 'X Plus';
+    tile.setAttribute('aria-label', 'X Plus');
     tile.setAttribute('aria-haspopup', 'dialog');
     tile.setAttribute('aria-controls', 'xcm-menu');
     tile.setAttribute('aria-expanded', 'false');
@@ -562,7 +735,7 @@
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
-    GM_registerMenuCommand('Media layouts: manage accounts', () => {
+    GM_registerMenuCommand('X Plus settings', () => {
       mountLauncher();
       manager(launch);
     });
@@ -656,6 +829,7 @@
   }
 
   function restore(previous) {
+    previous?.bar?.classList.remove('xcm-bar');
     previous?.thumbs?.remove();
     for (const node of previous?.hidden ?? []) node.classList.remove('xcm-hidden');
     previous?.layout?.classList.remove('xcm-layout');
@@ -711,6 +885,30 @@
       post.append(control);
     }
     return null;
+  }
+
+  function postBody(post, text) {
+    // The smallest box holding both the text and the reply/repost/like bar, so the floated
+    // thumbnail can sit beside all of it. Falls back to the text's own container.
+    const bar = [...post.querySelectorAll('[role="group"]')].find(node => belongsTo(node, post));
+    let body = text.parentElement;
+    if (bar) {
+      while (body && body !== post && !body.contains(bar)) body = body.parentElement;
+      if (!body || body === post) body = text.parentElement;
+    }
+    return body;
+  }
+
+  function markBar(state) {
+    // Beside a thumbnail, give the reply/repost/like bar the same fixed gap below the text on
+    // every post (see .xcm-bar in the styles).
+    const { layout, text } = state;
+    if (!layout || !text?.isConnected) return;
+    let bar = [...layout.querySelectorAll('[role="group"]')].find(node => !node.closest('.xcm-thumbs'));
+    while (bar && bar.parentElement !== layout) bar = bar.parentElement;
+    if (!bar || bar.contains(text)) return;
+    state.bar = bar;
+    bar.classList.add('xcm-bar');
   }
 
   function thumbnail(item) {
@@ -769,7 +967,10 @@
         return item.img === oldItem.img && item.root === oldItem.root && item.link === oldItem.link;
       })
       && (!previous.thumbs || (post.contains(previous.thumbs)
-        && (!text || previous.thumbs.previousElementSibling === text)))) return;
+        && (!text || previous.thumbs.parentElement === postBody(post, text))))) {
+      markBar(previous);
+      return;
+    }
 
     restore(previous);
     const next = { handle, signature, control, text, items, hidden: [] };
@@ -791,13 +992,15 @@
     if (!targets.size) return;
 
     if (text) {
-      text.after(thumbs);
-      const layout = text.parentElement;
+      const layout = postBody(post, text);
       const { display, flexDirection } = getComputedStyle(layout);
       if (layout !== post && (display === 'block' || (display === 'flex' && flexDirection === 'column'))) {
+        layout.prepend(thumbs); // first, so the name row, text and action bar all sit beside it
         layout.classList.add('xcm-layout');
         text.classList.add('xcm-text');
         next.layout = layout;
+      } else {
+        text.after(thumbs);
       }
     } else {
       targets.values().next().value.before(thumbs);
@@ -805,11 +1008,435 @@
     next.thumbs = thumbs;
     next.hidden = targets;
     for (const node of targets) node.classList.add('xcm-hidden');
+    markBar(next);
   }
+
+  // Suggestion boxes ("You might like", "Who to follow", "Suggested") hold two or more account
+  // rows with Follow buttons and no posts. Headings are translated, so match that shape instead.
+  const SUGGESTION_BOXES = 'li, aside section, [role="complementary"]';
+  const isAccountButton = node => /@[A-Za-z0-9_]{1,15}$/.test(node.getAttribute('aria-label') || '');
+
+  function hideSuggestions() {
+    if (settings.hideSuggestions !== true) {
+      for (const node of document.querySelectorAll('[data-xcm-suggest]')) {
+        node.classList.remove('xcm-hidden');
+        delete node.dataset.xcmSuggest;
+      }
+      return;
+    }
+    for (const button of document.querySelectorAll('button[aria-label*="@"]')) {
+      if (!isAccountButton(button) || button.closest('article, .xcm-menu, [data-xcm-suggest]')) continue;
+      for (let box = button.closest(SUGGESTION_BOXES); box; box = box.parentElement?.closest(SUGGESTION_BOXES)) {
+        if (box.querySelector('article')) break;
+        if ([...box.querySelectorAll('button[aria-label*="@"]')].filter(isAccountButton).length >= 2) {
+          box.classList.add('xcm-hidden');
+          box.dataset.xcmSuggest = '1';
+          break;
+        }
+      }
+    }
+  }
+
+  function installProfileAll(onNavigate) {
+    const hash = '#xplus-all';
+    const names = ['posts', 'reposts'];
+    const number = new Intl.NumberFormat(undefined, { notation: 'compact' });
+    let nav, tab, profile, view, dismissed;
+
+    GM_addStyle(`
+      .xpa-tab { position:relative; text-decoration:none; }
+      .xpa-tab::after { content:""; position:absolute; bottom:0; left:50%; width:26px;
+        height:4px; border-radius:4px; transform:translateX(-50%); }
+      .xpa-tab[aria-selected="true"]::after { background:#1d9bf0; }
+      .xpa-native-tab > :last-child { display:none !important; }
+      .xpa-native-hidden { display:none !important; }
+      .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
+        opacity:0; pointer-events:none; border:0; z-index:-1; }
+      .xpa-item { padding:12px 16px; border-bottom:1px solid color-mix(in srgb,currentColor 16%,transparent); }
+      .xpa-post { display:flex; align-items:flex-start; gap:10px; text-decoration:none; color:inherit; }
+      .xpa-post:focus-visible, .xpa-more:focus-visible { outline:2px solid #1d9bf0; outline-offset:3px; }
+      .xpa-avatar { width:38px; height:38px; flex:none; border-radius:50%; object-fit:cover; }
+      .xpa-copy { flex:1; min-width:0; }
+      .xpa-meta { display:flex; flex-wrap:wrap; gap:4px; overflow-wrap:anywhere; }
+      .xpa-at, .xpa-counts, .xpa-repost, .xpa-time { opacity:.65; }
+      .xpa-repost { font-size:.82em; margin:0 0 5px 48px; }
+      .xpa-text { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+      .xpa-media { width:min(96px,25vw); height:auto; aspect-ratio:1; object-fit:cover; border-radius:8px; }
+      .xpa-counts { margin-top:6px; font-size:.8em; }
+      .xpa-status { display:grid; justify-items:center; gap:8px; padding:16px; text-align:center; }
+      .xpa-more { color:inherit; background:transparent; padding:5px 12px; border-radius:16px; cursor:pointer;
+        border:1px solid color-mix(in srgb,currentColor 35%,transparent); font:inherit; }
+    `);
+
+    function element(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text) node.textContent = text;
+      return node;
+    }
+
+    function image(address, className) {
+      if (typeof address !== 'string') return null;
+      try {
+        const url = new URL(address);
+        if (url.origin !== 'https://pbs.twimg.com') return null;
+        const picture = element('img', className);
+        picture.alt = '';
+        picture.loading = 'lazy';
+        picture.src = url.href;
+        return picture;
+      } catch {
+        return null;
+      }
+    }
+
+    function formatDate(ms) {
+      const date = new Date(ms);
+      return {
+        label: date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
+        iso: date.toISOString(),
+      };
+    }
+
+    function row(item, profileHandle) {
+      const node = element('article', 'xpa-item');
+      if (item.feed === 'reposts') {
+        const repostedAt = formatDate(item.time);
+        node.append(element('div', 'xpa-repost', '@' + profileHandle + ' reposted · ' + repostedAt.label));
+      }
+      const link = element('a', 'xpa-post');
+      link.href = '/' + item.handle + '/status/' + item.postId;
+      link.append(image(item.avatar, 'xpa-avatar') ?? element('span', 'xpa-avatar'));
+      const copy = element('div', 'xpa-copy');
+      const meta = element('div', 'xpa-meta');
+      const displayMs = Number.isSafeInteger(item.postTime) && item.postTime > 0 ? item.postTime : item.time;
+      const displayDate = formatDate(displayMs);
+      const time = element('time', 'xpa-time', displayDate.label);
+      time.dateTime = displayDate.iso;
+      meta.append(element('strong', '', item.name || item.handle), element('span', 'xpa-at', '@' + item.handle), time);
+      copy.append(meta);
+      if (item.text) copy.append(element('p', 'xpa-text', item.text));
+      const counts = ['replies', 'reposts', 'likes'].flatMap((label, index) =>
+        Number.isFinite(item.counts?.[index]) ? [number.format(item.counts[index]) + ' ' + label] : []
+      );
+      if (counts.length) copy.append(element('div', 'xpa-counts', counts.join(' · ')));
+      link.append(copy);
+      const media = image(item.media, 'xpa-media');
+      if (media) link.append(media);
+      node.append(link);
+      return node;
+    }
+
+    function getProfile() {
+      const route = location.pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/(with_replies|reposts|media|likes|highlights|articles))?\/?$/);
+      if (!route) return null;
+      const base = '/' + route[1].toLowerCase() + '/';
+      for (const list of document.querySelectorAll('main [role="tablist"]')) {
+        const links = [...list.querySelectorAll('a[role="tab"][href]')];
+        const hasRepostsTab = links.some(link => link.pathname.toLowerCase() === base + 'reposts')
+          || (route[2] === 'reposts' && links.some(link => link.pathname.toLowerCase() === base + 'with_replies'));
+        if (!hasRepostsTab) continue;
+        const first = [...list.children].find(node =>
+          (node.getAttribute('role') === 'tab' || node.querySelector?.('[role="tab"]')) && node !== tab
+        );
+        const main = list.closest('main');
+        const timeline = main?.querySelector('[id^="urt:profile:"]')?.closest('section')
+          ?? main?.querySelector('[data-testid="primaryColumn"] article')?.closest('section');
+        if (first) return { handle: route[1], key: route[1].toLowerCase(), subtab: route[2], list, first, timeline };
+      }
+      return null;
+    }
+
+    function restoreNative(node) {
+      if (!node) return;
+      node.classList.remove('xpa-native-tab');
+      if (node.dataset.xpaHadActive === '1') {
+        node.setAttribute('data-active', '');
+        delete node.dataset.xpaHadActive;
+      }
+      if (node.getAttribute('aria-selected') === 'false') node.setAttribute('aria-selected', 'true');
+    }
+
+    function selection(active) {
+      if (!nav || !tab) return;
+      const selected = nav.querySelector('.xpa-native-tab');
+      if (!active && selected) restoreNative(selected);
+      const native = active && nav.querySelector('[role="tab"]:not(.xpa-tab)[aria-selected="true"]');
+      if (native) {
+        if (selected && selected !== native) restoreNative(selected);
+        native.classList.add('xpa-native-tab');
+        if (native.hasAttribute('data-active')) {
+          native.dataset.xpaHadActive = '1';
+          native.removeAttribute('data-active');
+        }
+        native.setAttribute('aria-selected', 'false');
+      }
+      const value = String(active);
+      if (tab.getAttribute('aria-selected') !== value) tab.setAttribute('aria-selected', value);
+      if (active) tab.setAttribute('data-active', '');
+      else tab.removeAttribute('data-active');
+    }
+
+    function closeView() {
+      if (!view) return;
+      const current = view;
+      view = null;
+      current.timeline.classList.remove('xpa-native-hidden');
+      current.observer?.disconnect();
+      window.removeEventListener('scroll', current.onScroll);
+      clearInterval(current.timer);
+      current.panel.remove();
+      for (const feed of Object.values(current.feeds)) feed.frame.remove();
+      selection(false);
+    }
+
+    function moveHash(value, replace = false) {
+      const url = new URL(location.href);
+      url.hash = value;
+      history[replace ? 'replaceState' : 'pushState'](history.state, '', url);
+    }
+
+    function dismiss() {
+      dismissed = profile?.key;
+      if (location.hash === hash) moveHash('', true);
+      closeView();
+    }
+
+    function expire(current, feed) {
+      feed.waiting = false;
+      current.failed = true;
+      render(current);
+    }
+
+    function tick(current) {
+      for (const feed of Object.values(current.feeds)) {
+        if (!feed.waiting) continue;
+        if (Date.now() > feed.deadline) {
+          expire(current, feed);
+          continue;
+        }
+        if (!feed.ready || current.failed) continue;
+        try {
+          const win = feed.frame.contentWindow;
+          const scrolling = win.document.scrollingElement;
+          if (scrolling) {
+            if (win.scrollY + win.innerHeight >= scrolling.scrollHeight - 4 && scrolling.scrollHeight > win.innerHeight) {
+              win.scrollTo(0, Math.max(0, scrolling.scrollHeight - win.innerHeight - 120));
+            }
+            win.scrollTo(0, scrolling.scrollHeight);
+          }
+        } catch {
+          expire(current, feed);
+        }
+      }
+    }
+
+    function shouldLoadMore(current) {
+      if (view !== current || current.failed || current.footer.hidden) return false;
+      return current.footer.getBoundingClientRect().top < innerHeight + 350;
+    }
+
+    function open(current) {
+      if (!current?.timeline || view) return;
+      const panel = element('section', 'xpa-profile');
+      panel.id = 'xpa-profile';
+      panel.setAttribute('aria-label', 'All posts and reposts');
+      const entries = element('div', 'xpa-entries');
+      const footer = element('div', 'xpa-status');
+      const status = element('span');
+      status.setAttribute('role', 'status');
+      const more = element('button', 'xpa-more');
+      more.type = 'button';
+      footer.append(status, more);
+      panel.append(entries, footer);
+      current.timeline.before(panel);
+      current.timeline.classList.add('xpa-native-hidden');
+
+      const feeds = Object.fromEntries(names.map(name => {
+        const frame = element('iframe', 'xpa-loader');
+        frame.title = 'X Plus ' + name + ' loader';
+        frame.setAttribute('aria-hidden', 'true');
+        frame.tabIndex = -1;
+        frame.inert = true;
+        const url = new URL('/' + current.handle + (name === 'reposts' ? '/reposts' : ''), location.origin);
+        url.searchParams.set('xplus-feed', name);
+        frame.src = url.href;
+        return [name, { frame, ready: false, oldest: Infinity, done: false, waiting: true, emptyPages: 0, deadline: Date.now() + 20000 }];
+      }));
+      const onScroll = () => {
+        if (shouldLoadMore(active)) loadMore(active);
+      };
+      const active = {
+        handle: current.handle,
+        feeds, panel, entries, footer, status, more,
+        timeline: current.timeline, rows: new Map(), cards: new Map(),
+        failed: false, onScroll,
+      };
+      view = active;
+      more.onclick = () => {
+        if (active.failed) {
+          closeView();
+          if (profile) open(profile);
+        } else loadMore(active);
+      };
+      for (const feed of Object.values(feeds)) document.body.append(feed.frame);
+      active.timer = setInterval(() => tick(active), 550);
+      window.addEventListener('scroll', onScroll, { passive: true });
+      if (typeof IntersectionObserver === 'function') {
+        active.observer = new IntersectionObserver(list => {
+          if (list.some(entry => entry.isIntersecting)) loadMore(active);
+        }, { rootMargin: '350px 0px' });
+        active.observer.observe(footer);
+      }
+      selection(true);
+      render(active);
+    }
+
+    function loadMore(current) {
+      if (view !== current || current.failed) return;
+      const feeds = Object.values(current.feeds);
+      if (feeds.some(feed => !feed.ready || feed.waiting)) return;
+      const next = feeds.filter(feed => !feed.done).sort((a, b) => b.oldest - a.oldest)[0];
+      if (!next) return;
+      next.waiting = true;
+      next.deadline = Date.now() + 18000;
+      render(current);
+      tick(current);
+    }
+
+    function render(current) {
+      const feeds = Object.values(current.feeds);
+      const ready = feeds.every(feed => feed.ready);
+      const done = feeds.every(feed => feed.done);
+      const waiting = feeds.some(feed => feed.waiting);
+      if (ready) {
+        // Withhold the boundary timestamp too, since another event may tie it on the next page.
+        const boundary = Math.max(...feeds.filter(feed => !feed.done).map(feed => feed.oldest));
+        const ordered = [...current.rows].filter(([, item]) => item.time > boundary)
+          .sort(([, a], [, b]) => b.time - a.time || b.eventId.length - a.eventId.length || b.eventId.localeCompare(a.eventId));
+        let cursor = current.entries.firstElementChild;
+        for (const [key, item] of ordered) {
+          let card = current.cards.get(key);
+          if (!card) {
+            card = row(item, current.handle);
+            current.cards.set(key, card);
+          }
+          if (card !== cursor) current.entries.insertBefore(card, cursor);
+          cursor = card.nextElementSibling;
+        }
+        while (cursor) {
+          const next = cursor.nextElementSibling;
+          cursor.remove();
+          cursor = next;
+        }
+      }
+
+      const label = current.failed ? 'Couldn’t load both timelines in order.'
+        : !ready ? 'Loading posts and reposts…'
+        : waiting ? 'Loading more…'
+        : done && !current.rows.size ? 'No posts or reposts to show.'
+        : '';
+      if (current.status.textContent !== label) current.status.textContent = label;
+      current.more.hidden = !current.failed && (waiting || done || !ready);
+      current.more.textContent = current.failed ? 'Retry' : 'Load more';
+      current.footer.hidden = done && !current.failed && current.rows.size > 0;
+    }
+
+    window.addEventListener('message', event => {
+      const current = view;
+      const page = event.data;
+      if (!current || event.origin !== location.origin || page?.type !== 'xplus:profile-page') return;
+      const feed = current.feeds[page.feed];
+      if (!feed || event.source !== feed.frame?.contentWindow || !Array.isArray(page.entries)) return;
+      if (feed.done || (page.knownCursor && (page.cursor ?? null) !== (feed.bottom ?? null))) return;
+      if (feed.ready && !page.knownCursor && !feed.waiting) return;
+
+      let added = 0;
+      for (const item of page.entries) {
+        if (!Number.isSafeInteger(item?.time) || item.time <= 0 || item.time > 8.64e15
+          || typeof item.eventId !== 'string' || !/^\d+$/.test(item.eventId)
+          || !/^\d+$/.test(item.postId ?? '') || !/^[A-Za-z0-9_]{1,15}$/.test(item.handle ?? '')) continue;
+        const key = page.feed + ':' + item.eventId;
+        if (!current.rows.has(key)) {
+          current.rows.set(key, { ...item, feed: page.feed });
+          added++;
+        }
+      }
+      const previousBottom = feed.bottom;
+      const hadOldest = Number.isSafeInteger(page.oldest);
+      feed.oldest = hadOldest ? Math.min(feed.oldest, page.oldest) : feed.oldest;
+      feed.bottom = typeof page.bottom === 'string' && page.bottom ? page.bottom : null;
+      feed.emptyPages = added === 0 && !hadOldest ? feed.emptyPages + 1 : 0;
+      const endedOnEmpty = added === 0 && !hadOldest && (previousBottom === feed.bottom || feed.emptyPages >= 2);
+      feed.done = page.done === true || !feed.bottom || endedOnEmpty;
+      feed.waiting = false;
+      feed.ready = true;
+      if (!feed.done && previousBottom === feed.bottom) current.failed = true;
+      render(current);
+      if (shouldLoadMore(current)) loadMore(current);
+    });
+
+    document.addEventListener('click', event => {
+      const clicked = event.target.closest?.('[role="tab"]');
+      if (clicked && clicked !== tab && nav?.contains(clicked)) dismiss();
+    }, true);
+
+    if (typeof onNavigate === 'function') {
+      window.addEventListener('hashchange', onNavigate);
+      window.addEventListener('popstate', onNavigate);
+    }
+
+    return {
+      sync(openByDefault) {
+        const current = getProfile();
+        if (!current || profile?.key !== current.key) {
+          closeView();
+          tab?.remove();
+          nav = tab = null;
+          dismissed = null;
+        }
+        profile = current;
+        if (!current) return;
+
+        if (nav !== current.list || !tab?.isConnected) {
+          selection(false);
+          tab?.remove();
+          nav = current.list;
+          const firstTab = current.first.getAttribute('role') === 'tab' ? current.first : current.first.querySelector('[role="tab"]');
+          tab = element('a', (firstTab?.className || '') + ' xpa-tab', 'All');
+          tab.href = '/' + current.handle + hash;
+          tab.setAttribute('role', 'tab');
+          tab.setAttribute('aria-controls', 'xpa-profile');
+          tab.addEventListener('click', event => {
+            if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            event.preventDefault();
+            event.stopPropagation();
+            dismissed = null;
+            if (location.hash !== hash) moveHash(hash);
+            open(profile);
+          });
+          current.first.before(tab);
+        }
+
+        const active = location.hash === hash || (openByDefault && !current.subtab && dismissed !== current.key);
+        if (view && (!active || view.timeline !== current.timeline)) closeView();
+        if (active && current.timeline) open(current);
+        selection(!!view);
+      },
+    };
+  }
+
+  const profileAll = installProfileAll(() => schedule());
 
   function scan() {
     pending = false;
     mountLauncher();
+    hideSuggestions();
+    try {
+      profileAll?.sync(settings.defaultProfileAll === true);
+    } catch (error) {
+      console.warn('[X Plus] profile All tab', error);
+    }
     for (const post of posts()) {
       try {
         process(post);
@@ -837,7 +1464,7 @@
   new MutationObserver(records => {
     if (records.some(record => {
       const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
-      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-mirror, .xcm-thumbs');
+      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-mirror, .xcm-thumbs, .xpa-profile, .xpa-tab');
     })) schedule();
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
@@ -922,4 +1549,11 @@
   }
   setInterval(schedule, 1800);
   schedule();
+  }
+
+  if (document.readyState === 'loading' || !document.body) {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
+  } else {
+    start();
+  }
 })();
