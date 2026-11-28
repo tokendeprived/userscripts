@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.9
+// @version      4.0.10
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -487,7 +487,8 @@
         const repost = /Repost|Retweet/i.test(op) && /User|Profile|Timeline/i.test(op);
         const feed = repost ? 'reposts' : /^(?:UserTweets|UserOriginals|UserPosts|ProfilePosts)/i.test(op) ? 'posts' : null;
         if (!feed || (!topLevel && feed !== frameFeed)) return null;
-        return { feed, profile: requestedProfile, cursor: variables.cursor || null, knownCursor: url.searchParams.has('variables') };
+        return { feed, profile: requestedProfile, cursor: variables.cursor || null,
+          knownCursor: url.searchParams.has('variables'), nativeSession: inlineSession?.token };
       } catch {
         return null;
       }
@@ -1564,7 +1565,8 @@
         opacity:0; pointer-events:none; border:0; z-index:-1; }
       .xpa-entries { list-style:none; margin:0; padding:0; width:100%; }
       .xpa-cloned { position:relative; width:100%; }
-      .xpa-item { padding:12px 16px; border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent); list-style:none; }
+      .xpa-item { padding:12px 16px; border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent); list-style:none;
+        font:15px/20px TwitterChirp, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
       .xpa-post { display:flex; align-items:flex-start; gap:10px; text-decoration:none; color:inherit; }
       .xpa-post:focus-visible, .xpa-more:focus-visible, .xpa-tab:focus-visible { outline:2px solid #1d9bf0; outline-offset:3px; }
       .xpa-avatar { width:40px; height:40px; flex:none; border-radius:50%; object-fit:cover; }
@@ -1585,7 +1587,8 @@
       .xpa-link-preview { display:block; color:inherit; text-decoration:none; overflow:hidden; border-radius:10px;
         border:1px solid color-mix(in srgb,currentColor 16%,transparent); }
       .xpa-link-title { display:block; padding:6px 10px; }
-      .xpa-counts { grid-column:1 / -1; margin-left:50px; font-size:13px; }
+      .xpa-counts { grid-column:1 / -1; margin-left:50px; display:flex; flex-wrap:wrap;
+        justify-content:space-between; gap:6px 16px; font-size:13px; color:#71767b; opacity:1; }
       .xpa-status { display:grid; justify-items:center; gap:8px; padding:16px; text-align:center; }
       .xpa-more[hidden] { display:none !important; }
       .xpa-more:not([hidden]) { display:inline-flex !important; align-items:center; justify-content:center;
@@ -1656,7 +1659,14 @@
       time.title = displayDate.full;
       meta.append(element('strong', '', item.name || item.handle), element('span', 'xpa-at', '@' + item.handle), time);
       copy.append(meta);
-      if (item.text) copy.append(element('p', 'xpa-text', item.text));
+      if (item.text) {
+        const cardUrl = item.card?.url;
+        const text = cardUrl ? item.text.replace(/\s+https:\/\/t\.co\/\w+$/, suffix => {
+          const shortUrl = suffix.trim();
+          return shortUrl === cardUrl || item.urls?.some(link => link.url === shortUrl && link.expanded === cardUrl) ? '' : suffix;
+        }) : item.text;
+        if (text) copy.append(element('p', 'xpa-text', text));
+      }
       const counts = ['replies', 'reposts', 'likes'].flatMap((label, index) =>
         Number.isFinite(item.counts?.[index]) ? [number.format(item.counts[index]) + ' ' + label] : []
       );
@@ -1699,7 +1709,11 @@
         assets.style.setProperty('--xpa-media-size', (Number(options.size) || 96) + 'px');
         content.append(assets);
       }
-      if (counts.length) content.append(element('div', 'xpa-counts', counts.join(' · ')));
+      if (counts.length) {
+        const footer = element('div', 'xpa-counts');
+        footer.append(...counts.map(count => element('span', '', count)));
+        content.append(footer);
+      }
       node.append(content);
       return node;
     }
@@ -1957,6 +1971,33 @@
       return subtab === 'reposts' ? 'reposts' : subtab ? null : 'posts';
     }
 
+    function advanceNativeList(top, height, viewport, waiting, resweep) {
+      const bottom = Math.max(0, height - viewport);
+      if (bottom <= 4 || viewport <= 0) return top;
+      // Leave an overlap so the virtualizer mounts the rows between pagination points.
+      if (top < bottom - 4) return Math.min(bottom, top + Math.max(1, Math.floor(viewport / 2)));
+      if (resweep) return 0;
+      return waiting ? Math.max(0, bottom - 120) : top;
+    }
+
+    function missingNativeRow(current, name) {
+      const cache = current.feeds[name].domCache;
+      return current.visible.some(([, item]) => item.feed === name && !cache.has(item.postId));
+    }
+
+    function scrollInlineTimeline(current, name, timeline, waiting) {
+      const feed = current.feeds[name];
+      const height = timeline.scrollHeight;
+      const viewport = timeline.clientHeight;
+      const top = timeline.scrollTop;
+      if (feed.inlineSweep?.timeline !== timeline) feed.inlineSweep = { timeline, height: null };
+      const resweep = !waiting && top >= height - viewport - 4 && feed.inlineSweep.height !== height
+        && missingNativeRow(current, name) && height - viewport > 4 && viewport > 0;
+      if (resweep) feed.inlineSweep.height = height;
+      const next = advanceNativeList(top, height, viewport, waiting, resweep);
+      if (next !== top) timeline.scrollTop = next;
+    }
+
     function tickInline(current) {
       const needs = Object.entries(current.feeds).filter(([, feed]) => feed.waiting && !feed.done);
       const expired = needs.find(([, feed]) => Date.now() > feed.deadline);
@@ -1978,14 +2019,14 @@
         render(current);
         onNavigate?.();
       }
-      if (!needs.length) return;
+      if (!needs.length) {
+        if (name && missingNativeRow(current, name)) scrollInlineTimeline(current, name, native.timeline, false);
+        return;
+      }
       pageWindow.postMessage({ type: 'xplus:read-inline', profile: current.key, session: current.inline }, location.origin);
       const [next, feed] = needs.find(([kind]) => kind === name) ?? needs[0];
       if (next === name) {
-        if (feed.ready) {
-          const bottom = native.timeline.scrollHeight - native.timeline.clientHeight;
-          if (bottom > 0) native.timeline.scrollTop = native.timeline.scrollTop >= bottom - 4 ? Math.max(0, bottom - 120) : bottom;
-        }
+        if (feed.ready) scrollInlineTimeline(current, name, native.timeline, true);
         return;
       }
       const state = history.state;
@@ -2065,9 +2106,13 @@
       // X salts pagination cursors per request; when the hidden iframe finishes hydrating its own
       // page 1 after fast SSR HTML, adopt the iframe's bottom cursor so page 2+ from it matches.
       const resyncFromFrame = !page.fromSsr && isInitial && feed.fromSsr;
+      // The first pagination request from the active page can carry a different cursor
+      // from a first page read out of Relay's cache. Later pages must still chain normally.
+      const firstInlinePage = current.inline && page.nativeSession === current.inline
+        && page.cursor && feed.ready && feed.waiting && !feed.inlineAdvanced && nativeFeedName() === feedName;
       if (!resyncFromFrame) {
         if (feed.done) return;
-        if (page.knownCursor && (page.cursor ?? null) !== (feed.bottom ?? null)) {
+        if (!firstInlinePage && page.knownCursor && (page.cursor ?? null) !== (feed.bottom ?? null)) {
           const key = page.cursor ?? '__initial__';
           if (!page.fromSsr && page.cursor && !feed.seenCursors.has(key)) {
             feed.pending.set(page.cursor, page);
@@ -2078,6 +2123,7 @@
       }
 
       let added = 0;
+      if (current.inline && page.cursor) feed.inlineAdvanced = true;
       for (const item of page.entries) {
         if (!Number.isSafeInteger(item?.time) || item.time <= 0 || item.time > 8.64e15
           || typeof item.eventId !== 'string' || !/^\d+$/.test(item.eventId)
@@ -2153,18 +2199,9 @@
             const scrolling = win?.document?.scrollingElement;
             if (scrolling) {
               const vh = win.innerHeight || 800;
-              const maxY = Math.max(0, scrolling.scrollHeight - vh);
-              if (feed.hasNativeDom && win.scrollY < maxY - 4) {
-                const step = Math.max(380, Math.floor(vh * 0.65));
-                const nextY = Math.min(maxY, win.scrollY + step);
-                win.scrollTo(0, nextY);
-                feed.harvestY = Math.max(feed.harvestY, nextY);
-              } else {
-                if (win.scrollY >= maxY - 4 && maxY > 0) {
-                  win.scrollTo(0, Math.max(0, maxY - 120));
-                }
-                win.scrollTo(0, scrolling.scrollHeight);
-              }
+              const nextY = advanceNativeList(win.scrollY, scrolling.scrollHeight, vh, true, false);
+              if (nextY !== win.scrollY) win.scrollTo(0, nextY);
+              feed.harvestY = Math.max(feed.harvestY, nextY);
             }
           } catch (err) {
             // Iframe may still be navigating; record diagnostic and let deadline expire if it persists.
@@ -2172,7 +2209,7 @@
           }
         } else if (feed.ready && feed.hasNativeDom && !current.failed) {
           // Step-scroll through unharvested visible items so X's virtualizer mounts their real HTML.
-          const missing = current.visible.some(([, item]) => item.feed === name && !feed.domCache.has(item.postId));
+          const missing = missingNativeRow(current, name);
           if (missing) {
             try {
               const win = feed.frame.contentWindow;
@@ -2181,9 +2218,8 @@
               const maxSafe = scrolling ? Math.max(0, scrolling.scrollHeight - vh) : 0;
               if (scrolling) {
                 if (win.scrollY < maxSafe - 4) {
-                  const step = Math.max(380, Math.floor(vh * 0.65));
                   const base = win.scrollY > feed.harvestY + vh ? feed.harvestY : win.scrollY;
-                  const nextY = Math.min(maxSafe, base + step);
+                  const nextY = advanceNativeList(base, scrolling.scrollHeight, vh, false, false);
                   win.scrollTo(0, nextY);
                   feed.harvestY = Math.max(feed.harvestY, nextY);
                 } else if (feed.resweptAtHeight !== scrolling.scrollHeight) {
