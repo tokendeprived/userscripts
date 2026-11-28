@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.2
+// @version      4.0.3
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1072,11 +1072,34 @@
     const shortLink = enclosingLink?.matches('a[href*="t.co/"]') && !enclosingLink.closest(TEXT);
     const looksLikePreview = media || shortLink || /card_img/i.test(source) || img.alt === 'Card image';
     let root = img.closest(CARD) ?? (looksLikePreview ? enclosingLink : null);
-    // The newer frontend splits a card into sibling links (image + headline, then "From site").
-    const group = root?.matches('a[href]') ? root.parentElement : null;
-    if (group && group !== post && [...group.children].every(child => child.matches('a[href]') && child.getAttribute('href') === root.getAttribute('href'))) root = group;
+    const cardHref = root?.matches('a[href]')
+      ? root.getAttribute('href')
+      : root?.querySelector('a[href]')?.getAttribute('href');
+    const isAttribution = node => {
+      if (!node || node.querySelector('img, video, ' + TEXT + ', ' + AUTHOR + ', ' + QUOTE + ', [role="group"]')) return false;
+      const value = node.textContent.trim();
+      return /^from\s+\S/i.test(value) && value.length < 80;
+    };
+    // Both classic and newer X often split a card and its "From site" attribution across sibling nodes.
+    const parent = root?.parentElement;
+    if (parent && parent !== post
+      && !parent.matches(TEXT + ', ' + AUTHOR + ', ' + QUOTE + ', [role="group"]')
+      && !parent.querySelector(TEXT + ', ' + AUTHOR + ', ' + QUOTE + ', [role="group"], ' + VIDEO)) {
+      const siblings = [...parent.children];
+      if (siblings.length > 1 && siblings.every(child =>
+        child === root
+        || isAttribution(child)
+        || (cardHref && child.matches('a[href]') && child.getAttribute('href') === cardHref)
+      )) {
+        root = parent;
+      }
+    }
     if (!root || root === post || !post.contains(root)) return null;
     if (root.querySelector(VIDEO + ', button, [role="button"], ' + TEXT + ', ' + QUOTE)) return null;
+    const extras = [];
+    for (const candidate of [root.nextElementSibling, root.parentElement !== post && root.parentElement?.children.length === 1 ? root.parentElement.nextElementSibling : null]) {
+      if (candidate && isAttribution(candidate) && !extras.includes(candidate)) extras.push(candidate);
+    }
     const link = root.matches('a[href], [role="link"]') ? root
       : root.querySelector('a[href], [role="link"]');
     if (!link) return null;
@@ -1085,6 +1108,10 @@
     const lines = [];
     while (leaves.nextNode()) {
       const line = leaves.currentNode.textContent.trim();
+      if (line) lines.push(line);
+    }
+    for (const extra of extras) {
+      const line = extra.textContent.trim();
       if (line) lines.push(line);
     }
     const domainIndex = lines.findIndex(line => /^from(?:\s+\S|$)/i.test(line));
@@ -1100,7 +1127,7 @@
     const titleElement = root.querySelector('[data-testid="card.title"], [data-testid$=".title"]');
     const title = titleElement?.textContent.trim() || link.getAttribute('title')
       || lines.find((line, index) => index !== domainIndex && line !== domain) || 'Linked article';
-    return { img, source, root, link, href, title, domain, kind: 'preview' };
+    return { img, source, root, extras, link, href, title, domain, kind: 'preview' };
   }
 
   function candidates(post, options, id) {
@@ -1306,6 +1333,9 @@
       const target = item.kind === 'photo' ? collapse(item, post, photos) : item.root;
       if ((text && target.contains(text)) || target.contains(control)) continue;
       targets.add(target);
+      for (const extra of item.extras ?? []) {
+        if (extra && (!text || !extra.contains(text)) && !extra.contains(control)) targets.add(extra);
+      }
       thumbs.append(thumbnail(item));
     }
     if (!targets.size) return;
@@ -1360,7 +1390,7 @@
     const hash = '#xplus-all';
     const names = ['posts', 'reposts'];
     const number = new Intl.NumberFormat(undefined, { notation: 'compact' });
-    let nav, tab, profile, view, dismissed;
+    let nav, tab, tabRoot, profile, view, dismissed;
 
     GM_addStyle(`
       .xpa-tab { position:relative; text-decoration:none; }
@@ -1486,7 +1516,8 @@
       try {
         const doc = feed.frame.contentDocument;
         if (!doc) return false;
-        for (const li of doc.querySelectorAll('main li')) {
+        const rows = doc.querySelectorAll('main li, [data-testid="primaryColumn"] [data-testid="cellInnerDiv"]');
+        for (const li of rows) {
           const article = li.querySelector('article');
           if (!article) continue;
           const overlay = li.querySelector('a[aria-hidden="true"][href*="/status/"]');
@@ -1503,6 +1534,105 @@
       return changed;
     }
 
+    function parseSsrPayload(payload, feedName) {
+      const timelineKey = feedName === 'posts' ? 'profile_user_originals_timeline' : 'profile_user_reposts_timeline';
+      const user = payload?.data?.user_result_by_screen_name?.result;
+      const instructions = user?.[timelineKey]?.timeline?.instructions;
+      if (!Array.isArray(instructions)) return null;
+      const unpack = r => r?.tweet ?? r;
+      let bottom = null, done = false, oldest = null;
+      const entries = [];
+      for (const inst of instructions) {
+        const kind = inst.__typename ?? inst.type;
+        if (kind === 'TimelineTerminateTimeline' && /bottom/i.test(inst.direction)) done = true;
+        const batch = kind === 'TimelineAddEntries' ? inst.entries
+          : kind === 'TimelineReplaceEntry' ? [inst.entry] : [];
+        for (const entry of batch ?? []) {
+          if (!entry) continue;
+          if (/^bottom$/i.test(entry.content?.cursor_type ?? entry.content?.cursorType)) bottom = entry.content.value ?? null;
+          const entryId = entry.entry_id ?? entry.entryId ?? '';
+          const itemContent = entry.content?.content ?? entry.content?.itemContent;
+          if (/^promoted-/i.test(entryId) || itemContent?.promotedMetadata || itemContent?.promoted_metadata) continue;
+          const result = unpack(itemContent?.tweet_results?.result);
+          if (!result) continue;
+          const time = Number(result.details?.created_at_ms ?? Date.parse(result.legacy?.created_at));
+          const eventId = result.rest_id ?? entryId.match(/^tweet-(\d+)$/)?.[1];
+          if (typeof eventId !== 'string' || !/^\d+$/.test(eventId) || !Number.isSafeInteger(time) || time <= 0) continue;
+          oldest = oldest === null ? time : Math.min(oldest, time);
+          const original = feedName === 'reposts'
+            ? unpack(result.legacy?.retweeted_status_results?.result ?? result.retweeted_status_results?.result)
+            : result;
+          const author = original?.core?.user_results?.result;
+          const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
+          const postId = original?.rest_id ?? original?.legacy?.id_str;
+          if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) continue;
+          const postTimeRaw = Number(original.details?.created_at_ms ?? Date.parse(original.legacy?.created_at));
+          const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
+          const images = original.media_entities2 ?? original.legacy?.extended_entities?.media ?? [];
+          let media = images[0]?.media_info?.original_img_url ?? images[0]?.media_info?.preview_image?.url
+            ?? images[0]?.media_url_https;
+          if (!media) {
+            const values = original.card?.legacy?.binding_values;
+            if (Array.isArray(values)) {
+              for (const k of ['photo_image_full_size_large', 'summary_photo_image_large', 'thumbnail_image_large', 'summary_photo_image', 'thumbnail_image', 'photo_image_full_size', 'player_image']) {
+                const m = values.find(v => v?.key === k && typeof v?.value?.image_value?.url === 'string');
+                if (m) { media = m.value.image_value.url; break; }
+              }
+            }
+          }
+          const counts = original.counts ?? original.legacy ?? {};
+          entries.push({
+            eventId, time, postTime, postId, handle,
+            name: author?.core?.name ?? author?.legacy?.name ?? handle,
+            avatar: author?.avatar?.image_url ?? author?.legacy?.profile_image_url_https,
+            squareAvatar: author?.profile_image_shape === 'Square',
+            text: original.note_tweet?.note_tweet_results?.result?.text ?? original.details?.full_text ?? original.legacy?.full_text ?? '',
+            media,
+            counts: [counts.reply_count, counts.retweet_count, counts.favorite_count],
+          });
+        }
+      }
+      return { cursor: null, knownCursor: true, entries, oldest, bottom, done };
+    }
+
+    function extractSsrTimeline(html, feedName) {
+      const timelineKey = feedName === 'posts' ? 'profile_user_originals_timeline' : 'profile_user_reposts_timeline';
+      let searchFrom = 0;
+      while (searchFrom < html.length) {
+        const idx = html.indexOf(timelineKey, searchFrom);
+        if (idx < 0) return null;
+        searchFrom = idx + timelineKey.length;
+        const startMarker = html.lastIndexOf('\\"data\\":{\\"user_result_by_screen_name\\"', idx);
+        const quoteStart = startMarker > 0 ? html.lastIndexOf('"', startMarker) : -1;
+        if (quoteStart < 0) continue;
+        let i = quoteStart + 1;
+        while (i < html.length) {
+          if (html[i] === '\\') { i += 2; continue; }
+          if (html[i] === '"') break;
+          i++;
+        }
+        try {
+          const payload = JSON.parse(JSON.parse(html.slice(quoteStart, i + 1)));
+          const page = parseSsrPayload(payload, feedName);
+          if (page) return page;
+        } catch {}
+      }
+      return null;
+    }
+
+    function fetchSsrPage(current, feedName) {
+      if (typeof window.fetch !== 'function') return;
+      const pathUrl = '/' + current.handle + (feedName === 'reposts' ? '/reposts' : '');
+      window.fetch(pathUrl, { credentials: 'include' })
+        .then(r => (r?.ok ? r.text() : ''))
+        .then(html => {
+          if (!html || view !== current || current.feeds[feedName]?.ready) return;
+          const page = extractSsrTimeline(html, feedName);
+          if (page) consumePage(current, feedName, page);
+        })
+        .catch(() => {});
+    }
+
     function getProfile() {
       const route = location.pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/(with_replies|reposts|media|likes|highlights|articles))?\/?$/);
       if (!route) return null;
@@ -1513,7 +1643,7 @@
           || (route[2] === 'reposts' && links.some(link => link.pathname.toLowerCase() === base + 'with_replies'));
         if (!hasRepostsTab) continue;
         const first = [...list.children].find(node =>
-          (node.getAttribute('role') === 'tab' || node.querySelector?.('[role="tab"]')) && node !== tab
+          (node.getAttribute('role') === 'tab' || node.querySelector?.('[role="tab"]')) && node !== tab && node !== tabRoot
         );
         const main = list.closest('main');
         const timeline = main?.querySelector('[id^="urt:profile:"]')?.closest('section')
@@ -1734,7 +1864,10 @@
           if (profile) open(profile);
         } else loadMore(active);
       };
-      for (const feed of Object.values(feeds)) document.body.append(feed.frame);
+      for (const [name, feed] of Object.entries(feeds)) {
+        document.body.append(feed.frame);
+        fetchSsrPage(active, name);
+      }
       active.timer = setInterval(() => tick(active), 280);
       window.addEventListener('scroll', onScroll, { passive: true });
       if (typeof IntersectionObserver === 'function') {
@@ -1828,8 +1961,8 @@
         const current = getProfile();
         if (!current || profile?.key !== current.key) {
           closeView();
-          tab?.remove();
-          nav = tab = null;
+          tabRoot?.remove();
+          nav = tab = tabRoot = null;
           dismissed = null;
         }
         profile = current;
@@ -1837,26 +1970,35 @@
 
         if (nav !== current.list || !tab?.isConnected) {
           selection(false);
-          tab?.remove();
+          tabRoot?.remove();
           nav = current.list;
-          // Clone a sibling link tab (e.g. Replies/Reposts, without Posts' dropdown chevron)
+          // Clone a sibling link tab (including any wrapper like <div role="presentation"> on classic X)
           // so All inherits X's exact height, typography, spacing, and active underline.
           const template = current.list.querySelector('a[role="tab"]:not(.xpa-tab)')
             ?? (current.first.getAttribute('role') === 'tab' ? current.first : current.first.querySelector('[role="tab"]'));
-          if (template && template.tagName === 'A') {
-            tab = template.cloneNode(true);
-            tab.removeAttribute('id');
-            tab.removeAttribute('data-active');
-            tab.removeAttribute('data-composite-item-active');
-            tab.classList.remove('xpa-native-tab');
-            tab.classList.add('xpa-tab');
-            const walker = document.createTreeWalker(tab, NodeFilter.SHOW_TEXT);
-            const textNodes = [];
-            while (walker.nextNode()) if (walker.currentNode.textContent.trim()) textNodes.push(walker.currentNode);
-            for (const node of textNodes) node.textContent = 'All';
-            if (!textNodes.length) tab.textContent = 'All';
+          let templateTop = template;
+          while (templateTop?.parentElement && templateTop.parentElement !== current.list) {
+            templateTop = templateTop.parentElement;
+          }
+          if (template && template.tagName === 'A' && templateTop) {
+            tabRoot = templateTop.cloneNode(true);
+            tab = templateTop === template ? tabRoot : tabRoot.querySelector('a[role="tab"], [role="tab"]');
+            if (!tab) {
+              tab = tabRoot = element('a', (template.className || '') + ' xpa-tab', 'All');
+            } else {
+              for (const el of [tabRoot, ...tabRoot.querySelectorAll('[id]')]) el.removeAttribute('id');
+              tab.removeAttribute('data-active');
+              tab.removeAttribute('data-composite-item-active');
+              tab.classList.remove('xpa-native-tab');
+              tab.classList.add('xpa-tab');
+              const walker = document.createTreeWalker(tab, NodeFilter.SHOW_TEXT);
+              const textNodes = [];
+              while (walker.nextNode()) if (walker.currentNode.textContent.trim()) textNodes.push(walker.currentNode);
+              for (const node of textNodes) node.textContent = 'All';
+              if (!textNodes.length) tab.textContent = 'All';
+            }
           } else {
-            tab = element('a', (template?.className || '') + ' xpa-tab', 'All');
+            tab = tabRoot = element('a', (template?.className || '') + ' xpa-tab', 'All');
           }
           tab.href = '/' + current.handle + hash;
           tab.setAttribute('role', 'tab');
@@ -1871,7 +2013,7 @@
             if (location.hash !== hash) moveHash(hash);
             open(profile);
           });
-          current.first.before(tab);
+          current.first.before(tabRoot);
         }
 
         const active = location.hash === hash || (openByDefault && !current.subtab && dismissed !== current.key);
