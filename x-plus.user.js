@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.10
+// @version      4.0.11
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -22,6 +22,118 @@
   // @@READER_START@@
   function profileRoute(pathname) {
     return pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/(with_replies|reposts|media|likes|highlights|articles))?\/?$/);
+  }
+
+  function nativeRepostBundle(pageWindow) {
+    // This is the X build used in the live proof of concept. Unknown builds keep the regular rows.
+    return pageWindow.performance?.getEntriesByType?.('resource')
+      ?.find(entry => entry.name === 'https://abs.twimg.com/x-web/x-web/assets/BPn6P7s6.js')?.name;
+  }
+
+  function startNativeReposts(pageWindow) {
+    const doc = pageWindow.document;
+    const mounts = new Map();
+    let imports, runtime;
+
+    function findRuntime(profile) {
+      if (!/^[a-z0-9_]{1,15}$/.test(profile)) return null;
+      const sample = doc.getElementById('urt:reposts:' + profile)?.querySelector('article');
+      if (!sample) return null;
+      const field = Object.keys(sample).find(key => key.startsWith('__reactFiber$'));
+      let fiber = field && sample[field];
+      while (fiber && !fiber.memoizedProps?.item?.content?.tweet) fiber = fiber.return;
+      if (!fiber) return null;
+      const providers = [];
+      let environment;
+      for (let parent = fiber.return; parent; parent = parent.return) {
+        const value = parent.memoizedProps?.value;
+        const candidate = value?.environment ?? value;
+        if (!environment && typeof candidate?.getStore === 'function') environment = candidate;
+        if (parent.tag === 10 && parent.type) providers.push([parent.type, value]);
+      }
+      return environment && { profile, props: fiber.memoizedProps, component: fiber.type, providers, environment };
+    }
+
+    function findItem(native, slot, ids) {
+      const { xpaNativeEvent: event, xpaNativeProfile: profile } = slot.dataset;
+      if (!/^\d+$/.test(event) || !/^[a-z0-9_]{1,15}$/.test(profile)) return null;
+      const source = native.environment.getStore().getSource();
+      const id = ids.find(key => key.endsWith(':tweet-' + event + ':content')
+        && key.toLowerCase().includes('"screenname":"' + profile + '"'));
+      if (!id) return null;
+      const record = source.get(id);
+      const content = source.get(record?.content?.__ref);
+      if (content?.__typename !== 'TimelineTweet') return null;
+      const seed = native.props.item;
+      const rebase = value => {
+        if (typeof value === 'string') return value.startsWith(seed.__id) ? id + value.slice(seed.__id.length) : value;
+        if (Array.isArray(value)) return value.map(rebase);
+        if (!value || typeof value !== 'object') return value;
+        return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+          [key, key === '__fragmentOwner' ? item : rebase(item)]));
+      };
+      const item = rebase(seed);
+      item.content.__id = content.__id;
+      item.content.tweet.__id = content.__id;
+      item.content.tweet.display_type = content.display_type;
+      const info = source.get(record?.client_event_info?.__ref);
+      item.client_event_info = info && item.client_event_info ? { ...item.client_event_info, __id: info.__id,
+        component: info.component, element: info.element } : null;
+      return item;
+    }
+
+    function poll() {
+      for (const [slot, mount] of mounts) {
+        if (!slot.isConnected) {
+          mount.root?.unmount();
+          mounts.delete(slot);
+        } else if (mount.error || Date.now() > mount.until && !slot.querySelector('article')) {
+          slot.parentElement.classList.remove('xpa-native-ready');
+          mount.root?.unmount();
+          mount.root = null;
+          delete slot.dataset.xpaNativeMounting;
+        } else if (!mount.ready && slot.querySelector('article')) {
+          mount.ready = true;
+          slot.parentElement.classList.add('xpa-native-ready');
+          slot.removeAttribute('aria-hidden');
+        }
+      }
+      const slots = [...doc.querySelectorAll('#xpa-profile [data-xpa-native-event]')].filter(slot => {
+        if (mounts.has(slot)) return false;
+        const bounds = slot.parentElement.getBoundingClientRect();
+        return bounds.bottom > -400 && bounds.top < pageWindow.innerHeight + 600;
+      });
+      if (!slots.length) return;
+      const url = nativeRepostBundle(pageWindow);
+      if (!url) return;
+      const profile = slots[0].dataset.xpaNativeProfile;
+      if (runtime?.profile !== profile) runtime = findRuntime(profile);
+      if (!runtime) return;
+      const available = runtime;
+      const ids = available.environment.getStore().getSource().getRecordIDs()
+        .filter(id => id.startsWith('client:urt:server:TimelineTimelineEntry:UserRepostsTimeline'));
+      for (const slot of slots) {
+        const item = findItem(available, slot, ids);
+        if (!item) continue;
+        const mount = { until: Date.now() + 5000 };
+        mounts.set(slot, mount);
+        slot.dataset.xpaNativeMounting = '1';
+        imports ??= import(url).then(module => ({ react: module.ip(), dom: module.uf() }));
+        imports.then(({ react, dom }) => {
+          if (!slot.isConnected) return;
+          mount.root = dom.createRoot(slot, { onUncaughtError: () => { mount.error = true; } });
+          let tree = react.createElement(available.component, { ...available.props, item });
+          tree = react.createElement(react.Suspense, { fallback: null }, tree);
+          for (const [context, value] of available.providers) tree = react.createElement(context, { value }, tree);
+          mount.root.render(tree);
+        }).catch(() => { mount.error = true; });
+      }
+    }
+
+    pageWindow.setInterval(() => {
+      try { poll(); } catch { /* A change inside X keeps the regular rows available. */ }
+      if (!doc.querySelector('#xpa-profile')) runtime = null;
+    }, 350);
   }
 
   function readRelayFeed(doc, feed, screenName, seenCursors) {
@@ -604,6 +716,7 @@
 
     if (topLevel) {
       pageWindow.addEventListener('message', publishInline);
+      startNativeReposts(pageWindow);
       return false;
     }
     sendDiag();
@@ -1565,6 +1678,10 @@
         opacity:0; pointer-events:none; border:0; z-index:-1; }
       .xpa-entries { list-style:none; margin:0; padding:0; width:100%; }
       .xpa-cloned { position:relative; width:100%; }
+      .xpa-entries > li:has(> .xpa-native-mount) { position:relative; }
+      .xpa-native-mount[aria-hidden="true"] { position:absolute; inset:0 0 auto; opacity:0; pointer-events:none; }
+      .xpa-native-ready { padding:0 !important; border:0 !important; }
+      .xpa-native-ready > :not(.xpa-native-mount) { display:none !important; }
       .xpa-item { padding:12px 16px; border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent); list-style:none;
         font:15px/20px TwitterChirp, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
       .xpa-post { display:flex; align-items:flex-start; gap:10px; text-decoration:none; color:inherit; }
@@ -2244,7 +2361,7 @@
       return current.footer.getBoundingClientRect().top < innerHeight + 350;
     }
 
-    function open(current, inline = false) {
+    function open(current, inline = Boolean(nativeRepostBundle(pageWindow))) {
       if (!current?.timeline?.isConnected || view) return;
       const panel = element('section', 'xpa-profile');
       panel.id = 'xpa-profile';
@@ -2252,7 +2369,7 @@
       const entries = element('ul', 'xpa-entries');
       entries.addEventListener('click', event => {
         if (event.defaultPrevented || event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-        if (event.target.closest('a[href], .xcm-trigger, .xcm-thumbs, .xcm-menu')) return;
+        if (event.target.closest('a[href], .xcm-trigger, .xcm-thumbs, .xcm-menu, .xpa-native-mount')) return;
         const cloned = event.target.closest('.xpa-cloned');
         const href = cloned?.dataset.xpaHref;
         if (href) location.assign(href);
@@ -2365,9 +2482,17 @@
           const expectedMedia = item.photos?.length || Number(!!item.card?.image);
           const cachedNative = cached && cached.media >= expectedMedia ? cached.node : null;
           let card = current.cards.get(key);
-          if (!card || (cachedNative && renderedSources.get(card) !== cachedNative)) {
+          if (!card || (cachedNative && renderedSources.get(card) !== cachedNative
+            && !card.classList.contains('xpa-native-ready') && !card.querySelector('[data-xpa-native-mounting]'))) {
             const nextCard = cachedNative ? cloneNativePost(cachedNative, item, current.key) : row(item, current.handle);
             if (cachedNative) renderedSources.set(nextCard, cachedNative);
+            if (item.feed === 'reposts' && nativeRepostBundle(pageWindow)) {
+              const slot = element('div', 'xpa-native-mount');
+              slot.dataset.xpaNativeEvent = item.eventId;
+              slot.dataset.xpaNativeProfile = current.key;
+              slot.setAttribute('aria-hidden', 'true');
+              nextCard.append(slot);
+            }
             if (card) {
               if (cursor === card) cursor = card.nextElementSibling;
               card.remove();
