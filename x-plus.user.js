@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.19
+// @version      4.0.21
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -192,6 +192,9 @@
         if (!slot.isConnected) {
           mount.root?.unmount();
           mounts.delete(slot);
+        } else if (!mount.ready && !mount.error && !slot.getClientRects().length) {
+          // Kept aside while a post is open: give it its time once it is shown again.
+          mount.until = Math.max(mount.until, Date.now() + 10000);
         } else if (mount.root !== null && (mount.error || Date.now() > mount.until && !mount.ready)) {
           debug(mount.error ? 'render error' : 'never drawn', slot, mount.error);
           slot.parentElement.classList.remove('xpa-native-ready');
@@ -217,14 +220,16 @@
       }
       const route = profileRoute(pageWindow.location.pathname);
       const key = route?.[1]?.toLowerCase();
-      if (profile !== key) {
+      // A post opened from All keeps the profile's rows and data: Back shows them again as they were.
+      if (key && profile !== key) {
         runtimes.clear();
+        queries.clear();
         for (const hold of retained) hold?.dispose?.();
         retained = [];
         fetching.clear();
         profile = key;
       }
-      if (!profile || !doc.getElementById('xpa-profile')) return;
+      if (!key || !doc.getElementById('xpa-profile')) return;
       const url = nativeTimelineBundle(pageWindow);
       if (!url) return;
       const feed = route[2] === 'reposts' ? 'reposts' : !route[2] ? 'posts' : null;
@@ -1801,7 +1806,7 @@
     const names = ['posts', 'reposts'];
     const renderedSources = new WeakMap();
     const rowItems = new WeakMap();
-    let nav, tab, tabRoot, profile, view, dismissed, nativePosts, savedFeed, returningProfile, photoViewer;
+    let nav, tab, tabRoot, profile, view, dismissed, nativePosts, savedFeed, returningProfile, photoViewer, parked;
 
     GM_addStyle(`
       [role="tablist"] .xpa-tab { position:relative; display:flex !important; justify-content:center; align-items:center;
@@ -1840,8 +1845,14 @@
       .xpa-awaiting-native.xpa-native-skip { display:none; }
       .xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip) ~ li { height:0 !important; padding:0 !important;
         border:0 !important; overflow:hidden !important; opacity:0 !important; pointer-events:none !important; }
-      .xpa-native-status { display:none; padding:16px; text-align:center; }
-      .xpa-entries:has(.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)) + .xpa-native-status { display:block; }
+      .xpa-native-status { display:none; padding:16px; justify-content:center; }
+      .xpa-entries:has(.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)) + .xpa-native-status { display:flex; }
+      .xpa-spinner { width:26px; height:26px; box-sizing:border-box; border-radius:50%;
+        border:3px solid rgb(29 155 240 / .2); border-top-color:#1d9bf0; animation:xpa-spin .75s linear infinite; }
+      @keyframes xpa-spin { to { transform:rotate(360deg); } }
+      .xpa-status > .xpa-spinner { display:none; }
+      .xpa-status.xpa-loading > .xpa-spinner { display:block; }
+      .xpa-entries:has(.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)) ~ .xpa-status > .xpa-spinner { display:none; }
       .xpa-native-mount[aria-hidden="true"] { position:absolute; inset:0 0 auto; opacity:0; pointer-events:none; }
       .xpa-native-ready { padding:0 !important; border:0 !important; }
       .xpa-native-ready > :not(.xpa-native-mount) { display:none !important; }
@@ -2139,19 +2150,79 @@
       else tab.removeAttribute('data-active');
     }
 
-    function closeView() {
+    function dropParked() {
+      if (!parked) return;
+      parked.keeper?.disconnect();
+      parked.timeline.classList.remove('xpa-native-hidden');
+      unmaskInlineTimeline(parked);
+      parked.panel.remove();
+      parked = null;
+    }
+
+    function closeView(keep = false) {
       if (!view) return;
       const current = view;
       view = null;
       clearPhotoViewer();
-      current.timeline.classList.remove('xpa-native-hidden');
-      unmaskInlineTimeline(current);
       current.observer?.disconnect();
       window.removeEventListener('scroll', current.onScroll);
       clearInterval(current.timer);
-      current.panel.remove();
+      dropParked();
       for (const feed of Object.values(current.feeds)) feed.frame?.remove();
+      if (keep && current.inline && !current.failed) {
+        // Like X's own tabs, keep the drawn rows while a post is open, so Back puts them straight
+        // back instead of drawing and scrolling the whole list again. Everything stays as it is
+        // until X takes the profile off the page (no flash of X's own list), then the rows wait
+        // aside, still drawn.
+        parked = current;
+        const keepAside = () => {
+          if (parked !== current || current.panel.isConnected && current.panel.parentElement?.id !== 'xpa-parked'
+            && current.timeline.isConnected) return;
+          let holder = document.getElementById('xpa-parked');
+          if (!holder) {
+            holder = element('div');
+            holder.id = 'xpa-parked';
+            holder.hidden = true;
+            holder.setAttribute('aria-hidden', 'true');
+            holder.inert = true;
+            document.body.append(holder);
+          }
+          if (current.panel.parentElement !== holder) holder.append(current.panel);
+          current.keeper?.disconnect();
+          current.keeper = null;
+        };
+        // Runs before the page side's next check, which would end rows taken off the page.
+        current.keeper = new MutationObserver(keepAside);
+        current.keeper.observe(document.documentElement, { childList: true, subtree: true });
+        return;
+      }
+      current.timeline.classList.remove('xpa-native-hidden');
+      unmaskInlineTimeline(current);
+      current.panel.remove();
       selection(false);
+    }
+
+    function resume(current, native, snapshot) {
+      view = current;
+      current.keeper?.disconnect();
+      current.keeper = null;
+      current.restore = { snapshot, until: Date.now() + 30000 };
+      if (current.timeline !== native.timeline) current.timeline.classList.remove('xpa-native-hidden');
+      maskInlineTimeline(current, native.timeline);
+      if (location.hash !== hash) moveHash(hash, true);
+      current.timer = setInterval(() => tick(current), 280);
+      window.addEventListener('scroll', current.onScroll, { passive: true });
+      if (typeof IntersectionObserver === 'function') {
+        current.observer = new IntersectionObserver(list => {
+          if (list.some(entry => entry.isIntersecting) && shouldLoadMore(current)) loadMore(current);
+        }, { rootMargin: '350px 0px' });
+        current.observer.observe(current.footer);
+      }
+      selection(true);
+      render(current);
+      restorePosition(current);
+      requestAnimationFrame(() => restorePosition(current));
+      syncPhotoViewer();
     }
 
     function unmaskInlineTimeline(current) {
@@ -2643,6 +2714,16 @@
 
     function open(current, inline = Boolean(nativeTimelineBundle(pageWindow))) {
       if (!current?.timeline?.isConnected || view) return;
+      if (parked) {
+        const kept = parked;
+        const snapshot = kept.key === current.key && inline ? takePosition(current) : null;
+        if (snapshot) {
+          parked = null;
+          resume(kept, current, snapshot);
+          return;
+        }
+        dropParked();
+      }
       const panel = element('section', 'xpa-profile');
       panel.id = 'xpa-profile';
       panel.setAttribute('aria-label', 'All posts and reposts');
@@ -2658,10 +2739,18 @@
       const footer = element('div', 'xpa-status');
       const status = element('span');
       status.setAttribute('role', 'status');
-      const nativeStatus = element('div', 'xpa-native-status', 'Loading rows from X…');
+      // Like X's own tabs: a spinner at the end while there is more to show, no button.
+      const spinner = () => {
+        const node = element('div', 'xpa-spinner');
+        node.setAttribute('role', 'progressbar');
+        node.setAttribute('aria-label', 'Loading');
+        return node;
+      };
+      const nativeStatus = element('div', 'xpa-native-status');
+      nativeStatus.append(spinner());
       const more = element('button', 'xpa-more');
       more.type = 'button';
-      footer.append(status, more);
+      footer.append(spinner(), status, more);
       panel.append(entries, nativeStatus, footer);
       current.timeline.before(panel);
       current.timeline.classList.add('xpa-native-hidden');
@@ -2825,12 +2914,12 @@
         : '';
       const label = current.failed
         ? 'Couldn’t load both timelines in order' + (failInfo ? ' (' + failInfo + ').' : '.')
-        : !ready ? 'Loading posts and reposts…'
-        : waiting ? 'Loading more…'
         : done && !current.rows.size ? 'No posts or reposts to show.'
         : '';
       if (current.status.textContent !== label) current.status.textContent = label;
-      current.more.hidden = !current.failed && (waiting || done || !ready);
+      current.footer.classList.toggle('xpa-loading', !current.failed && !done);
+      // More pages load as you scroll; the button is only for retrying after a failure.
+      current.more.hidden = !current.failed;
       current.more.textContent = current.failed ? 'Retry' : 'Load more';
       current.footer.hidden = done && !current.failed && current.rows.size > 0;
     }
@@ -2914,8 +3003,10 @@
         if (!current && view?.inline && location.hash === hash
           && profileRoute(location.pathname)?.[1]?.toLowerCase() === view.key) return;
         if (!current || profile?.key !== current.key) {
-          if (view && !savedFeed && /\/status\/\d+/.test(location.pathname)) savePosition(view, false);
-          closeView();
+          const toPost = /\/status\/\d+/.test(location.pathname);
+          if (view && !savedFeed && toPost) savePosition(view, false);
+          closeView(toPost && !!view && savedFeed?.profile === view.key);
+          if (current && parked?.key !== current.key) dropParked();
           tabRoot?.remove();
           nav = tab = tabRoot = null;
           dismissed = null;
