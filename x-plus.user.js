@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.25
+// @version      4.0.26
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1058,15 +1058,14 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       --xcm-dock-surface: var(--xcm-launch-background, light-dark(#fff, #151515));
       --xcm-dock-ink: var(--xcm-launch-color, light-dark(#0f1419, #e7e9ea));
       position: fixed; right: var(--xcm-launch-right, 16px);
-      bottom: var(--xcm-launch-bottom, calc(76px + env(safe-area-inset-bottom, 0px)));
+      bottom: var(--xcm-launch-bottom);
       width: var(--xcm-launch-width, 56px); height: var(--xcm-launch-height, 56px);
       box-sizing: border-box; padding: 0; z-index: 2147483646;
       color: var(--xcm-dock-ink); background: var(--xcm-dock-surface);
       border: var(--xcm-launch-border-width, 1px) solid var(--xcm-launch-border, light-dark(#d7dce0, #383838));
       border-radius: var(--xcm-launch-radius, 16px);
       box-shadow: var(--xcm-launch-shadow, none);
-      transition: background-color var(--xcm-dock-duration, 150ms) var(--xcm-dock-easing, ease-out),
-        border-color var(--xcm-dock-duration, 150ms) var(--xcm-dock-easing, ease-out);
+      transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 140ms ease-out;
       -webkit-tap-highlight-color: transparent;
     }
     #xcm-launch[hidden] { display: none; }
@@ -1074,10 +1073,10 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       background: color-mix(in srgb, var(--xcm-dock-surface), currentColor 8%);
     }
     #xcm-launch[aria-expanded="true"] { border-color: light-dark(#126d63, #73d8c0); }
-    #xcm-launch:active { background: color-mix(in srgb, var(--xcm-dock-surface), currentColor 16%); }
+    #xcm-launch:active { transform: scale(.94); }
     #xcm-launch:focus-visible { outline: 2px solid light-dark(#126d63, #73d8c0); }
-    #xcm-launch .xcm-icon { font-size: 23px; }
-    #xcm-launch .xcm-icon::after { background: light-dark(#126d63, #73d8c0); }
+    .xcm-launch-mark { font: 650 23px / 1 system-ui, sans-serif; letter-spacing: -.05em; }
+    .xcm-launch-mark span { color: light-dark(#126d63, #73d8c0); }
     .xcm-post-trigger {
       width: 32px; height: 32px; padding: 0; flex: none; align-self: center;
       /* Like X's own header buttons, take no layout height so the name row keeps its size. */
@@ -1102,12 +1101,25 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       box-shadow: 0 10px 32px #0003;
       font: 13px / 1.4 system-ui, sans-serif;
     }
-    .xcm-dock-menu { height: min(520px, var(--xcm-dock-panel-height, calc(100dvh - 20px))); }
+    .xcm-dock-menu {
+      --paper: light-dark(#fff, #161616);
+      --paper-2: light-dark(#f4f5f5, #222);
+      --ink: light-dark(#0f1419, #f2f3f4);
+      --soft: light-dark(#536471, #a2a6ab);
+      --line: light-dark(#e5e7e8, #353535);
+      width: min(392px, calc(100vw - 20px));
+      height: min(520px, var(--xcm-dock-panel-height, calc(100dvh - 20px)));
+      border-radius: 20px;
+      transform-origin: bottom right;
+    }
     .xcm-dock-menu > .xcm-panel { flex: 1; }
-    .xcm-dock-menu .xcm-accounts { flex: 1 1 0; }
-    .xcm-menu-opening { animation: xcm-menu-in var(--xcm-dock-duration, 160ms) var(--xcm-dock-easing, ease-out) both; }
+    .xcm-dock-menu .xcm-titlebar { padding: 12px 16px; }
+    .xcm-dock-menu .xcm-accounts { flex: 1 1 0; background: var(--paper); }
+    .xcm-dock-menu .xcm-account-row { padding: 8px 6px 8px 10px; }
+    .xcm-dock-menu .xcm-handle { background: transparent; font-weight: 600; }
+    .xcm-menu-opening { animation: xcm-menu-in 180ms cubic-bezier(.2,.75,.25,1) both; }
     @keyframes xcm-menu-in {
-      from { opacity: 0; transform: translateY(8px); }
+      from { opacity: 0; transform: translateY(6px) scale(.97); }
       to { opacity: 1; transform: translateY(0); }
     }
     @media (prefers-reduced-motion: reduce) {
@@ -1259,14 +1271,12 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     closing.inert = true;
     closing.setAttribute('aria-hidden', 'true');
     const motion = getComputedStyle(closing);
-    const duration = motion.getPropertyValue('--xcm-dock-duration').trim();
-    const milliseconds = parseFloat(duration) * (duration.endsWith('ms') ? 1 : 1000);
     const start = { opacity: motion.opacity || 1, transform: motion.transform };
     closing.getAnimations().forEach(animation => animation.cancel());
     const animation = closing.animate([
       start,
-      { opacity: 0, transform: 'translateY(8px)' },
-    ], { duration: Number.isFinite(milliseconds) ? milliseconds : 160, easing: 'ease-in', fill: 'forwards' });
+      { opacity: 0, transform: 'translateY(6px) scale(.97)' },
+    ], { duration: 120, easing: 'ease-in', fill: 'forwards' });
     animation.finished.catch(() => {}).then(() => {
       closing.remove();
       if (exitingMenu === closing) exitingMenu = null;
@@ -1282,12 +1292,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     anchor.setAttribute('aria-expanded', 'true');
     menu = make('div', '', opening ? 'xcm-menu xcm-menu-opening' : 'xcm-menu');
     menu.dataset.xcmTheme = launch.dataset.xcmTheme || '';
-    if (anchor === launch) {
-      menu.classList.add('xcm-dock-menu');
-      for (const property of ['--xcm-dock-duration', '--xcm-dock-easing']) {
-        menu.style.setProperty(property, launch.style.getPropertyValue(property));
-      }
-    }
+    if (anchor === launch) menu.classList.add('xcm-dock-menu');
     menu.id = 'xcm-menu';
     menu.setAttribute('role', 'dialog');
     menu.setAttribute('aria-labelledby', 'xcm-title');
@@ -1508,8 +1513,22 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   const launch = trigger('X Plus', toggleManager, 'xcm-floating-trigger');
   launch.id = 'xcm-launch';
   launch.hidden = true;
+  const launchMark = make('span', 'X', 'xcm-launch-mark');
+  launchMark.setAttribute('aria-hidden', 'true');
+  launchMark.append(make('span', '+'));
+  launch.replaceChildren(launchMark);
   let nativeDock = [];
   let dockPage = location.pathname;
+  let activeDockControl;
+  let observedDockPanel = false;
+  const controlSelector = 'button, [role="button"], a[href], [role="link"]';
+
+  function fixedContainer(node) {
+    for (let container = node; container; container = container.parentElement) {
+      if (getComputedStyle(container).position === 'fixed') return container;
+    }
+    return null;
+  }
 
   function paintsSurface(style) {
     return (style.backgroundColor && style.backgroundColor !== 'rgba(0, 0, 0, 0)')
@@ -1533,7 +1552,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
   function floatingControls() {
     const controls = [];
-    for (const node of document.querySelectorAll('button, [role="button"], a[href], [role="link"]')) {
+    for (const node of document.querySelectorAll(controlSelector)) {
       if (node.closest('article, nav, [role="dialog"], .xcm-menu, #xcm-launch')) continue;
       const rect = node.getBoundingClientRect();
       if (rect.width < 32 || rect.height < 32 || rect.width > 100 || rect.height > 100
@@ -1543,8 +1562,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       if (style.visibility === 'hidden' || style.opacity === '0' || node.closest('[hidden], [aria-hidden="true"], [inert]')) continue;
       const hit = document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2);
       if (hit && !node.contains(hit)) continue;
-      let container = node;
-      while (container && getComputedStyle(container).position !== 'fixed') container = container.parentElement;
+      const container = fixedContainer(node);
       if (!container) continue;
 
       const names = [node.getAttribute('aria-label'), node.getAttribute('title'),
@@ -1556,6 +1574,34 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       }
     }
     return controls;
+  }
+
+  function dockPanelOpen(controls) {
+    return controls.some(node => {
+      if (node.closest('[aria-expanded="true"], [aria-pressed="true"]')) return true;
+      const ids = node.getAttribute('aria-controls')?.trim().split(/\s+/) || [];
+      return ids.some(id => {
+        const panel = document.getElementById(id);
+        return panel && !panel.closest('[hidden], [aria-hidden="true"], [inert]') && panel.getClientRects().length
+          && getComputedStyle(panel).visibility === 'visible';
+      });
+    });
+  }
+
+  function isDockDismissal(target) {
+    const node = target.closest?.(controlSelector);
+    if (!node || node.closest('.xcm-menu, article')) return false;
+    const label = [node.getAttribute('aria-label'), node.getAttribute('title'), node.getAttribute('data-testid')].join(' ');
+    if (!/close|minimi[sz]e|collapse|dismiss/i.test(label)) return false;
+    const rect = fixedContainer(node)?.getBoundingClientRect();
+    return rect?.width >= 220 && rect.height >= 180
+      && innerWidth - rect.right <= 80 && innerHeight - rect.bottom <= 128;
+  }
+
+  function hideLauncher() {
+    if (menuAnchor === launch) close();
+    if (exitingMenu?.classList.contains('xcm-dock-menu')) exitingMenu.remove();
+    launch.hidden = true;
   }
 
   function surfaceTheme(style) {
@@ -1587,22 +1633,36 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       !control.kind && (namedGrok ? above(namedGrok, control) : controls.some(upper =>
         !upper.kind && Math.abs(upper.rect.width - control.rect.width) < 8 && above(upper, control))));
     const grok = namedGrok || (chat && controls.find(control => !control.kind && above(control, chat)));
-    const anchor = grok || chat;
+    if (dockPage !== location.pathname) {
+      hideLauncher();
+      dockPage = location.pathname;
+      activeDockControl = null;
+      observedDockPanel = false;
+    }
     nativeDock = [grok?.node, chat?.node].filter(Boolean);
-    const dockExpanded = nativeDock.some(node => node.closest('[aria-expanded="true"], [aria-pressed="true"]'));
-    if (menuAnchor === launch && (dockPage !== location.pathname || dockExpanded || (!anchor && !launch.hidden))) close();
-    dockPage = location.pathname;
-    launch.hidden = !anchor || dockExpanded;
-    syncTheme(anchor?.surface);
-    if (!anchor) {
-      launch.removeAttribute('style');
+    const dockExpanded = dockPanelOpen(activeDockControl ? [...nativeDock, activeDockControl] : nativeDock);
+    if (activeDockControl) {
+      if (dockExpanded || !nativeDock.includes(activeDockControl)) observedDockPanel = true;
+      else if (observedDockPanel) {
+        activeDockControl = null;
+        observedDockPanel = false;
+      }
+    }
+    syncTheme(grok?.surface);
+    if (!grok || dockExpanded || activeDockControl) {
+      if (dockExpanded || activeDockControl || !launch.hidden) hideLauncher();
       return;
     }
 
-    const { rect, style, surface } = anchor;
-    const chatGap = grok && chat && aligned(rect, chat.rect) ? chat.rect.top - rect.bottom : 0;
+    const { rect, style, surface } = grok;
+    const chatGap = chat && above(grok, chat) ? chat.rect.top - rect.bottom : 0;
     const gap = chatGap > 0 && chatGap <= 24 ? chatGap : 12;
-    const transition = [surface, style].find(paint => parseFloat(paint.transitionDuration) > 0);
+    const top = rect.top - gap - rect.height;
+    if (top < 8 || controls.some(({ rect: other }) => other.right > rect.right - rect.width && other.right - other.width < rect.right
+      && other.bottom > top && other.top < rect.top - gap)) {
+      hideLauncher();
+      return;
+    }
     launch.style.setProperty('--xcm-launch-right', Math.max(0, innerWidth - rect.right) + 'px');
     launch.style.setProperty('--xcm-launch-bottom', (innerHeight - rect.top + gap) + 'px');
     launch.style.setProperty('--xcm-launch-width', rect.width + 'px');
@@ -1614,8 +1674,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     launch.style.setProperty('--xcm-launch-border', surface.borderTopStyle === 'solid' ? surface.borderTopColor : '');
     launch.style.setProperty('--xcm-launch-border-width', surface.borderTopStyle === 'solid' ? surface.borderTopWidth : '');
     launch.style.setProperty('--xcm-launch-shadow', surface.boxShadow);
-    launch.style.setProperty('--xcm-dock-duration', transition?.transitionDuration.split(',')[0] || '');
-    launch.style.setProperty('--xcm-dock-easing', transition?.transitionTimingFunction.match(/^(?:[a-z-]+\([^)]*\)|[^,]+)/i)?.[0] || '');
+    launch.hidden = false;
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
@@ -1932,29 +1991,66 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     markBar(next);
   }
 
-  // Suggestion boxes ("You might like", "Who to follow", "Suggested") hold two or more account
-  // rows with Follow buttons and no posts. Headings are translated, so match that shape instead.
-  const SUGGESTION_BOXES = 'li, aside section, [role="complementary"]';
-  const isAccountButton = node => /@[A-Za-z0-9_]{1,15}$/.test(node.getAttribute('aria-label') || '');
+  const SUGGESTION_HEADING = 'h1, h2, h3, h4, h5, h6, [role="heading"]';
+  const SUGGESTION_NAME = /^(?:Who to follow|You might like|Suggested)$/i;
+  const SUGGESTION_REGION = '[aria-label="Who to follow" i], [aria-label="You might like" i], '
+    + '[data-testid^="whoToFollow" i], [data-testid^="youMightLike" i]';
+  const SUGGESTION_ROWS = '[data-testid="UserCell"], button[data-testid$="-follow"]';
+  const SIDEBAR = '[data-testid="sidebarColumn"], aside, [role="complementary"]';
+  const SUGGESTION_BOUNDARY = 'body, main, [role="main"], article, nav, [role="dialog"], .xcm-menu, '
+    + SIDEBAR + ', [data-testid="primaryColumn"], [role="feed"], [aria-label^="Timeline:"]';
+  const accountButtons = box => [...box.querySelectorAll('button[aria-label*="@"]')]
+    .filter(button => /@[A-Za-z0-9_]{1,15}$/.test(button.getAttribute('aria-label')));
+
+  function suggestionBox(marker) {
+    const sidebar = marker.closest(SIDEBAR);
+    for (let box = marker; box && !box.matches(SUGGESTION_BOUNDARY); box = box.parentElement) {
+      if (box.querySelector('article, [data-testid="tweet"]')) break;
+      if (box !== marker && [...box.querySelectorAll(SUGGESTION_HEADING)]
+        .some(heading => heading !== marker && !SUGGESTION_NAME.test(heading.textContent.trim()))) break;
+      if ((box.matches(SUGGESTION_REGION) && !box.matches('a, button'))
+          || box.querySelector(SUGGESTION_ROWS) || accountButtons(box).length) return box;
+    }
+    // Some recommendation cards are themselves exposed as complementary regions inside the sidebar.
+    return sidebar?.matches(SUGGESTION_REGION) && sidebar.parentElement?.closest('[data-testid="sidebarColumn"]') ? sidebar : null;
+  }
+
+  function suggestionWrapper(box) {
+    for (let parent = box.parentElement; parent && !parent.matches(SUGGESTION_BOUNDARY); parent = box.parentElement) {
+      const hasOtherContent = [...parent.childNodes].some(node => node !== box && (node.textContent.trim()
+        || (node.nodeType === Node.ELEMENT_NODE && (node.matches('input, button, a, img, video, canvas, iframe')
+          || node.querySelector('input, button, a, img, video, canvas, iframe')))));
+      if (hasOtherContent) break;
+      box = parent;
+    }
+    return box;
+  }
 
   function hideSuggestions() {
-    if (settings.hideSuggestions !== true) {
-      for (const node of document.querySelectorAll('[data-xcm-suggest]')) {
+    const boxes = new Set();
+    if (settings.hideSuggestions === true) {
+      const markers = document.querySelectorAll(SUGGESTION_HEADING + ', ' + SUGGESTION_REGION);
+      for (const marker of markers) {
+        if (marker.closest('article, nav, .xcm-menu')) continue;
+        if (!marker.matches(SUGGESTION_REGION) && !SUGGESTION_NAME.test(marker.textContent.trim())) continue;
+        const box = suggestionBox(marker);
+        if (box) boxes.add(suggestionWrapper(box));
+      }
+      for (const section of document.querySelectorAll('[data-testid="sidebarColumn"] section, aside section')) {
+        if (!section.querySelector('article, [data-testid="tweet"], section') && accountButtons(section).length >= 2) {
+          boxes.add(suggestionWrapper(section));
+        }
+      }
+    }
+    for (const node of document.querySelectorAll('[data-xcm-suggest]')) {
+      if (!boxes.has(node)) {
         node.classList.remove('xcm-hidden');
         delete node.dataset.xcmSuggest;
       }
-      return;
     }
-    for (const button of document.querySelectorAll('button[aria-label*="@"]')) {
-      if (!isAccountButton(button) || button.closest('article, .xcm-menu, [data-xcm-suggest]')) continue;
-      for (let box = button.closest(SUGGESTION_BOXES); box; box = box.parentElement?.closest(SUGGESTION_BOXES)) {
-        if (box.querySelector('article')) break;
-        if ([...box.querySelectorAll('button[aria-label*="@"]')].filter(isAccountButton).length >= 2) {
-          box.classList.add('xcm-hidden');
-          box.dataset.xcmSuggest = '1';
-          break;
-        }
-      }
+    for (const box of boxes) {
+      box.classList.add('xcm-hidden');
+      box.dataset.xcmSuggest = '1';
     }
   }
 
@@ -3281,13 +3377,31 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   }
 
   document.addEventListener('click', event => {
-    if (menuAnchor === launch && nativeDock.some(node => node.contains(event.target))) close();
+    const control = nativeDock.find(node => node.contains(event.target));
+    if (control) {
+      // Some dock variants keep the trigger mounted and expose no expanded state.
+      const closing = activeDockControl === control || dockPanelOpen([control]);
+      activeDockControl = closing ? null : control;
+      observedDockPanel = false;
+      hideLauncher();
+      schedule();
+    } else if (activeDockControl && isDockDismissal(event.target)) {
+      activeDockControl = null;
+      observedDockPanel = false;
+      schedule();
+    }
   }, true);
   document.addEventListener('click', event => {
     if (!event.target.closest?.('.xcm-menu, .xcm-trigger')) close();
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') close(true);
+    if (event.key !== 'Escape') return;
+    if (menu) close(true);
+    else if (activeDockControl) {
+      activeDockControl = null;
+      observedDockPanel = false;
+      schedule();
+    }
   });
   window.addEventListener('resize', () => {
     mountLauncher();
@@ -3301,7 +3415,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     })) schedule();
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
-    attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label', 'data-active', 'aria-selected', 'aria-expanded', 'aria-pressed', 'hidden', 'aria-hidden'],
+    attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label', 'aria-controls', 'data-active', 'aria-selected', 'aria-expanded', 'aria-pressed', 'hidden', 'aria-hidden'],
   });
   const themeObserver = new MutationObserver(schedule);
   for (const node of [document.body, document.documentElement]) {
