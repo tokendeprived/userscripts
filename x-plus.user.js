@@ -1,13 +1,16 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.26
+// @version      4.0.27
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addStyle
+// @grant        GM_xmlhttpRequest
+// @connect      pbs.twimg.com
+// @connect      127.0.0.1
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
 // @run-at       document-start
@@ -1388,6 +1391,511 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     show();
   }
 
+  function installImageTranslator() {
+    const tokenKey = 'xplus-image-translator-token';
+    let token = GM_getValue(tokenKey, '');
+    const endpoint = 'http://127.0.0.1:54863';
+    const maxImageBytes = 15 * 1024 * 1024;
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'closed' });
+    document.documentElement.appendChild(host);
+    shadow.innerHTML = `
+      <style>
+        :host { all: initial; }
+        button, select { font: inherit; }
+        button { cursor: pointer; }
+        .trigger { position: fixed; z-index: 2147483646; display: none; transform: translateX(-100%); padding: 7px 11px; border: 1px solid #fff8; border-radius: 18px; background: #14171aee; color: white; font: 600 13px system-ui; box-shadow: 0 2px 8px #0006; }
+        [hidden] { display: none !important; }
+        .surface, .controls { position: fixed; z-index: 2147483647; }
+        .surface { overflow: hidden; pointer-events: none; border-radius: 16px; box-shadow: 0 0 0 1px #7ed4ed33, 0 0 18px #54caf02b; }
+        .surface::after { content: ""; position: absolute; inset: 0; padding: 2px; border-radius: inherit; background: linear-gradient(125deg, #7de8d7, #80bbf9 49%, #bca5f5); mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0); mask-composite: exclude; }
+        .controls { box-sizing: border-box; width: max-content; max-width: min(100vw - 16px, 510px); padding: 6px; border: 1px solid #adc6ec42; border-radius: 23px; background: linear-gradient(150deg, #172438f5, #101824f5); color: #eef5ff; font: 500 13px/1.3 system-ui; backdrop-filter: blur(18px); box-shadow: inset 0 1px #fff1, 0 9px 24px #040d205c; }
+        .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+        .controls select, .controls button { min-height: 34px; box-sizing: border-box; padding: 4px 11px; border: 1px solid transparent; border-radius: 999px; background: #2a3a51; color: inherit; }
+        .controls select { max-width: min(144px, 31vw); color-scheme: dark; cursor: pointer; }
+        .controls .mode { background: #a6e8e6; color: #142d41; font-weight: 650; }
+        .controls :is(select, button):hover:not(:disabled) { border-color: currentColor; }
+        .controls :is(select, button):focus-visible { outline: 2px solid #aee2ff; outline-offset: 2px; }
+        .controls button:disabled { opacity: .55; cursor: default; }
+        .controls .close { width: 34px; padding: 0; background: #ffffff0b; font-size: 20px; line-height: 1; }
+        .arrow { color: #a5b9d6; font-size: 16px; }
+        .status { min-width: 0; margin: 5px 9px 2px; color: #c1d2e8; font-size: 12px; overflow-wrap: anywhere; }
+        .status:empty { display: none; }
+        .regions { position: absolute; pointer-events: none; }
+        .erase, .region { position: absolute; box-sizing: border-box; }
+        .erase { pointer-events: none; }
+        .region { overflow: hidden; padding: 1px 2px; color: #111; font-family: Arial, sans-serif; line-height: 1.05; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; pointer-events: auto; cursor: text; }
+        .region span { padding-inline: 1px; box-decoration-break: clone; }
+      </style>
+      <button class="trigger" type="button">Translate</button>
+      <div class="surface" hidden><div class="regions"></div></div>
+      <section class="controls" aria-label="Image translation" hidden>
+        <div class="actions">
+          <select class="source" aria-label="Source language"><option value="auto">Auto detect</option></select>
+          <span class="arrow" aria-hidden="true">→</span>
+          <select class="target" aria-label="Target language"><option value="eng_Latn">English</option></select>
+          <button class="mode" type="button">Original text</button>
+          <button class="close" type="button" aria-label="Close translation">×</button>
+        </div>
+        <p class="status" role="status"></p>
+      </section>`;
+
+    const trigger = shadow.querySelector('.trigger');
+    const surface = shadow.querySelector('.surface');
+    const status = shadow.querySelector('.status');
+    const source = shadow.querySelector('.source');
+    const target = shadow.querySelector('.target');
+    const controls = shadow.querySelector('.controls');
+    const modeButton = shadow.querySelector('.mode');
+    controls.addEventListener('click', event => event.stopPropagation());
+    surface.addEventListener('click', event => event.stopPropagation());
+    const viewerImage = new Image();
+    const regions = shadow.querySelector('.regions');
+    let hoveredImage = null;
+    let selectedImage = null;
+    const visibleImages = new WeakSet();
+    let selectedUrl = null;
+    let imageBytes = null;
+    let languageLoad = null;
+    let requestNumber = 0;
+    let result = null;
+    let mode = 'translation';
+    let imageObjectUrl = null;
+
+    function request(options) {
+      const isHelperRequest = options.url.startsWith(endpoint + '/');
+      return new Promise((resolve, reject) => {
+        GM_xmlhttpRequest({
+          timeout: 300000,
+          anonymous: true,
+          ...options,
+          onload: response => response.status >= 200 && response.status < 300
+            ? resolve(response)
+            : reject(new Error(isHelperRequest && response.status === 404 ? 'The helper rejected the token.'
+              : (isHelperRequest && response.responseText) ||
+                `Could not ${isHelperRequest ? 'reach the helper' : 'download the image from X'} (${response.status}).`)),
+          onerror: () => reject(new Error(isHelperRequest
+            ? 'Could not connect to the local helper. Run start.cmd, then reopen the image.'
+            : 'Could not download the image from X. Reopen the post and try again.')),
+          ontimeout: () => reject(new Error(isHelperRequest ? 'The local helper took too long.' : 'The image download from X took too long.')),
+        });
+      });
+    }
+
+    async function downloadImage(displayedUrl) {
+      const sourceUrl = new URL(displayedUrl);
+      if (sourceUrl.origin !== 'https://pbs.twimg.com' || !sourceUrl.pathname.startsWith('/media/')) {
+        throw new Error('This image is unavailable for translation.');
+      }
+      const sizedSuffix = /:(thumb|small|medium|large|orig|\d+x\d+)$/;
+      const suffix = sourceUrl.pathname.match(sizedSuffix);
+      const currentSize = suffix?.[1] || sourceUrl.searchParams.get('name');
+      const fallbackOrder = currentSize === 'orig' || currentSize === 'large' || /^\d{4,}x\d{4,}$/.test(currentSize)
+        ? [displayedUrl, 'large'] : ['large', displayedUrl];
+      const variants = ['orig', ...fallbackOrder].map(size => {
+        if (size === displayedUrl) return displayedUrl;
+        const url = new URL(displayedUrl);
+        if (suffix) url.pathname = url.pathname.replace(sizedSuffix, `:${size}`);
+        else url.searchParams.set('name', size);
+        return url.href;
+      });
+      let lastError;
+      for (const url of new Set([...variants, displayedUrl])) {
+        try {
+          const { response } = await request({ method: 'GET', url, responseType: 'arraybuffer', timeout: 20000 });
+          if (response?.byteLength && response.byteLength <= maxImageBytes) return response;
+          lastError = new Error('This image is empty or too large to read.');
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      throw lastError;
+    }
+
+    function visibleRect(image) {
+      if (!image?.isConnected || !visibleImages.has(image)) return null;
+      const rect = image.getBoundingClientRect();
+      if (!image.complete || !image.naturalWidth || rect.top < 0 || rect.left < 0 || rect.bottom > innerHeight || rect.right > innerWidth ||
+          rect.width < 80 || rect.height < 80) return null;
+      return rect;
+    }
+
+    function positionButton() {
+      const rect = token && hoveredImage !== selectedImage && visibleRect(hoveredImage);
+      trigger.style.display = rect ? 'block' : 'none';
+      if (!rect) return;
+      trigger.style.top = `${rect.top + 8}px`;
+      trigger.style.left = `${rect.right - 8}px`;
+    }
+
+    let placementFrame = 0;
+    function schedulePlacement() {
+      if (placementFrame) return;
+      placementFrame = requestAnimationFrame(() => {
+        placementFrame = 0;
+        positionButton();
+        positionOverlay();
+      });
+    }
+
+    const visibility = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting && entry.intersectionRatio === 1) visibleImages.add(entry.target);
+        else visibleImages.delete(entry.target);
+      }
+      schedulePlacement();
+    }, { threshold: 1 });
+    const resize = new ResizeObserver(schedulePlacement);
+    resize.observe(controls);
+    const layoutShifts = typeof PerformanceObserver === 'function' &&
+      PerformanceObserver.supportedEntryTypes?.includes('layout-shift')
+      ? new PerformanceObserver(schedulePlacement) : null;
+
+    function setHovered(image) {
+      if (hoveredImage === image) return;
+      if (hoveredImage && hoveredImage !== selectedImage) {
+        hoveredImage.removeEventListener('load', schedulePlacement);
+        visibility.unobserve(hoveredImage);
+        visibleImages.delete(hoveredImage);
+      }
+      hoveredImage = image;
+      if (image && image !== selectedImage) {
+        visibility.observe(image);
+        image.addEventListener('load', schedulePlacement);
+      }
+      schedulePlacement();
+    }
+
+    function imageUrl(image) {
+      const address = image?.currentSrc || image?.src;
+      if (!address) return null;
+      try {
+        const url = new URL(address);
+        return url.origin === 'https://pbs.twimg.com' && url.pathname.startsWith('/media/') ? url : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function mediaPath(url) {
+      return url?.pathname.replace(/:(?:thumb|small|medium|large|orig|\d+x\d+)$/, '');
+    }
+
+    document.addEventListener('pointerover', event => {
+      if (event.target === host) return;
+      const image = event.target instanceof HTMLImageElement ? event.target : null;
+      setHovered(token && imageUrl(image) && (image.closest(POST + ', [role="dialog"]') ||
+        /\/status\/\d+\/photo\/\d+/.test(location.pathname)) ? image : null);
+    });
+    addEventListener('scroll', schedulePlacement, true);
+    addEventListener('resize', schedulePlacement);
+
+    function fitText() {
+      if (surface.hidden) return;
+      for (const element of regions.querySelectorAll('.region')) {
+        element.style.height = element.dataset.height;
+        const lineCount = Number(element.dataset.lines);
+        let fontSize = Math.min(42, Math.max(6, element.clientHeight * 0.8 / lineCount));
+        element.style.fontSize = `${fontSize}px`;
+        while ((element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) && fontSize > 6) {
+          fontSize -= 0.5;
+          element.style.fontSize = `${fontSize}px`;
+        }
+        if (element.scrollHeight > element.clientHeight) element.style.height = `${element.scrollHeight}px`;
+      }
+    }
+
+    function positionRegion(element, box) {
+      Object.assign(element.style, { left: `${box.x * 100}%`, top: `${box.y * 100}%`,
+        width: `${box.width * 100}%`, height: `${box.height * 100}%` });
+    }
+
+    function sampleBackground(context, box) {
+      if (context && imageObjectUrl) {
+        try {
+          const { width, height } = context.canvas;
+          const points = [
+            [box.x - 0.003, box.y - 0.003],
+            [box.x + box.width + 0.003, box.y - 0.003],
+            [box.x - 0.003, box.y + box.height + 0.003],
+            [box.x + box.width + 0.003, box.y + box.height + 0.003],
+          ];
+          const colors = points.map(([x, y]) => context.getImageData(
+            Math.max(0, Math.min(width - 1, Math.round(x * width))),
+            Math.max(0, Math.min(height - 1, Math.round(y * height))), 1, 1
+          ).data);
+          return [0, 1, 2].map(channel => colors.map(color => color[channel]).sort((a, b) => a - b)[2]);
+        } catch { /* Use the default readable colors if sampling is unavailable. */ }
+      }
+      return [255, 255, 255];
+    }
+
+    function renderRegions() {
+      regions.replaceChildren();
+      modeButton.textContent = mode === 'original' ? 'Show translation' : 'Original text';
+      modeButton.disabled = !result?.regions.length || (mode === 'original' && !result.language);
+      if (!result) return;
+      let context = null;
+      try {
+        const canvas = document.createElement('canvas');
+        const scale = Math.min(1, 1200 / Math.max(viewerImage.naturalWidth, viewerImage.naturalHeight));
+        canvas.width = Math.max(1, Math.round(viewerImage.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(viewerImage.naturalHeight * scale));
+        context = canvas.getContext('2d', { willReadFrequently: true });
+        context.drawImage(viewerImage, 0, 0, canvas.width, canvas.height);
+      } catch { context = null; }
+      const covers = document.createDocumentFragment();
+      const textLayers = document.createDocumentFragment();
+      for (const item of result.regions) {
+        const text = mode === 'original' ? item.text : item.translation;
+        if (!text) continue;
+        const element = document.createElement('div');
+        element.className = 'region';
+        element.dir = 'auto';
+        positionRegion(element, item);
+        element.dataset.height = element.style.height;
+        element.dataset.lines = String(item.text.split('\n').length);
+        const lines = item.lines || [item];
+        const rgb = sampleBackground(context, lines[0]);
+        const span = document.createElement('span');
+        span.textContent = text;
+        span.style.backgroundColor = `rgb(${rgb.join(',')})`;
+        element.style.color = rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722 > 150 ? '#111' : '#fff';
+        element.appendChild(span);
+        for (const line of lines) {
+          const cover = document.createElement('div');
+          cover.className = 'erase';
+          positionRegion(cover, line);
+          cover.style.backgroundColor = `rgb(${sampleBackground(context, line).join(',')})`;
+          covers.appendChild(cover);
+        }
+        textLayers.appendChild(element);
+      }
+      regions.append(covers, textLayers);
+      requestAnimationFrame(fitText);
+    }
+
+    function objectOffset(value, gap) {
+      if (value?.endsWith('%')) return gap * parseFloat(value) / 100;
+      if (value?.endsWith('px')) return parseFloat(value);
+      if (value === 'left' || value === 'top') return 0;
+      if (value === 'right' || value === 'bottom') return gap;
+      return gap / 2;
+    }
+
+    function positionOverlay() {
+      if (selectedImage && (!selectedImage.isConnected ||
+          mediaPath(imageUrl(selectedImage)) !== mediaPath(new URL(selectedUrl)))) {
+        close();
+        return;
+      }
+      const rect = visibleRect(selectedImage);
+      const wasHidden = surface.hidden;
+      surface.hidden = controls.hidden = !rect;
+      if (!rect) return;
+
+      const style = getComputedStyle(selectedImage);
+      const contentInset = side => (parseFloat(style[`padding${side}`]) || 0) + (parseFloat(style[`border${side}Width`]) || 0);
+      const top = rect.top + contentInset('Top');
+      const left = rect.left + contentInset('Left');
+      const width = rect.right - left - contentInset('Right');
+      const height = rect.bottom - top - contentInset('Bottom');
+      Object.assign(surface.style, { top: `${top}px`, left: `${left}px`, width: `${width}px`, height: `${height}px` });
+
+      let imageWidth = width;
+      let imageHeight = height;
+      const { naturalWidth, naturalHeight } = selectedImage;
+      if (naturalWidth && naturalHeight && style.objectFit !== 'fill') {
+        const contain = Math.min(width / naturalWidth, height / naturalHeight);
+        let scale = contain;
+        if (style.objectFit === 'cover') scale = Math.max(width / naturalWidth, height / naturalHeight);
+        if (style.objectFit === 'none') scale = 1;
+        if (style.objectFit === 'scale-down') scale = Math.min(1, contain);
+        imageWidth = naturalWidth * scale;
+        imageHeight = naturalHeight * scale;
+      }
+      const [horizontal, vertical] = (style.objectPosition || '50% 50%').split(' ');
+      const resized = regions.style.width !== `${imageWidth}px` || regions.style.height !== `${imageHeight}px`;
+      Object.assign(regions.style, { width: `${imageWidth}px`, height: `${imageHeight}px`,
+        left: `${objectOffset(horizontal, width - imageWidth)}px`, top: `${objectOffset(vertical, height - imageHeight)}px` });
+      if (resized || wasHidden) fitText();
+
+      const barWidth = controls.offsetWidth;
+      const barHeight = controls.offsetHeight;
+      const centered = rect.left + (rect.width - barWidth) / 2;
+      const below = rect.bottom + 12;
+      const above = rect.top - barHeight - 12;
+      controls.style.left = `${Math.max(8, Math.min(centered, innerWidth - barWidth - 8))}px`;
+      controls.style.top = `${below + barHeight <= innerHeight - 8 ? below : above >= 8 ? above : rect.bottom - barHeight - 6}px`;
+    }
+    viewerImage.addEventListener('load', renderRegions);
+
+    async function loadLanguages(accessToken) {
+      const response = await request({ method: 'GET', url: `${endpoint}/languages`, timeout: 5000,
+        headers: { 'X-Local-Token': accessToken } });
+      const codes = JSON.parse(response.responseText).languages;
+      if (!Array.isArray(codes) || !codes.includes('eng_Latn')) throw new Error('Unexpected response from the local helper.');
+      return codes;
+    }
+
+    function populateLanguages(codes) {
+      const names = new Intl.DisplayNames(['en'], { type: 'language' });
+      const scriptNames = new Intl.DisplayNames(['en'], { type: 'script' });
+      const entries = codes.map(code => {
+        const [language, script] = code.split('_');
+        return { code, name: names.of(language), script };
+      });
+      const options = entries.map(({ code, name, script }) => {
+        const variant = entries.some(other => other.code !== code && other.name === name);
+        return { code, label: variant ? `${name} (${scriptNames.of(script)})` : name };
+      }).sort((a, b) => a.label.localeCompare(b.label));
+      source.options.length = 1;
+      for (const { code, label } of options) source.add(new Option(label, code));
+      target.replaceChildren(...options.map(({ code, label }) => new Option(label, code, code === 'eng_Latn', code === 'eng_Latn')));
+    }
+
+    async function translateImage() {
+      if (!selectedImage) return;
+      const thisRequest = ++requestNumber;
+      const requestedUrl = selectedUrl;
+      result = null;
+      renderRegions();
+      status.textContent = 'Translating…';
+      source.options[0].text = 'Auto detect';
+      try {
+        if (!languageLoad) {
+          const accessToken = token;
+          languageLoad = loadLanguages(accessToken).then(codes => {
+            if (token === accessToken) populateLanguages(codes);
+          }).catch(error => {
+            if (token === accessToken) languageLoad = null;
+            throw error;
+          });
+        }
+        await languageLoad;
+        if (thisRequest !== requestNumber) return;
+        if (!imageBytes) {
+          const image = await downloadImage(requestedUrl);
+          if (thisRequest !== requestNumber) return;
+          imageBytes = image;
+          if (imageObjectUrl) URL.revokeObjectURL(imageObjectUrl);
+          imageObjectUrl = URL.createObjectURL(new Blob([imageBytes]));
+          viewerImage.src = imageObjectUrl;
+        }
+        const response = await request({
+          method: 'POST', url: `${endpoint}/translate`,
+          headers: { 'Content-Type': 'application/octet-stream', 'X-Local-Token': token,
+            'X-Source-Language': source.value, 'X-Target-Language': target.value },
+          data: new Blob([imageBytes]),
+        });
+        if (thisRequest !== requestNumber) return;
+        result = JSON.parse(response.responseText);
+        if (!result.regions.length) {
+          status.textContent = 'No text found. Try choosing the source language.';
+        } else if (!result.language) {
+          mode = 'original';
+          status.textContent = 'Could not detect the language. Choose the source language.';
+        } else {
+          const detected = [...source.options].find(option => option.value === result.language);
+          if (source.value === 'auto' && detected) source.options[0].text = `Auto: ${detected.text}`;
+          status.textContent = '';
+        }
+        renderRegions();
+      } catch (error) {
+        if (thisRequest !== requestNumber) return;
+        try { status.textContent = JSON.parse(error.message).error || error.message; }
+        catch { status.textContent = error.message; }
+      }
+    }
+
+    trigger.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!token || !visibleRect(hoveredImage) || !imageUrl(hoveredImage)) return;
+      close();
+      selectedImage = hoveredImage;
+      selectedUrl = selectedImage.currentSrc || selectedImage.src;
+      resize.observe(selectedImage);
+      layoutShifts?.observe({ type: 'layout-shift' });
+      mode = 'translation';
+      translateImage();
+      positionOverlay();
+      positionButton();
+      if (event.detail === 0) source.focus({ preventScroll: true });
+    });
+    source.addEventListener('change', () => { mode = 'translation'; translateImage(); });
+    target.addEventListener('change', () => { mode = 'translation'; translateImage(); });
+    modeButton.addEventListener('click', () => {
+      mode = mode === 'original' ? 'translation' : 'original';
+      renderRegions();
+    });
+    function close() {
+      if (!selectedImage) return;
+      requestNumber++;
+      resize.unobserve(selectedImage);
+      layoutShifts?.disconnect();
+      if (hoveredImage !== selectedImage) {
+        selectedImage.removeEventListener('load', schedulePlacement);
+        visibility.unobserve(selectedImage);
+        visibleImages.delete(selectedImage);
+      }
+      selectedImage = null;
+      selectedUrl = null;
+      imageBytes = null;
+      result = null;
+      surface.hidden = controls.hidden = true;
+      regions.replaceChildren();
+      viewerImage.removeAttribute('src');
+      if (imageObjectUrl) URL.revokeObjectURL(imageObjectUrl);
+      imageObjectUrl = null;
+      positionButton();
+    }
+    shadow.querySelector('.close').addEventListener('click', close);
+    addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || controls.hidden || event.defaultPrevented) return;
+      event.stopImmediatePropagation();
+      close();
+    }, true);
+
+    let setupNumber = 0;
+    async function configure(feedback) {
+      // Use browser chrome for credential entry so the page never receives the token in a form.
+      const answer = window.prompt('Paste the local image translator token. Leave blank to disconnect.');
+      if (answer === null) return;
+      const candidate = answer.trim();
+      if (candidate && !/^[A-Za-z0-9_-]{43}$/.test(candidate)) {
+        feedback('Enter the token from the helper’s .local/token.txt file.');
+        return;
+      }
+      const thisSetup = ++setupNumber;
+      if (candidate) {
+        feedback('Connecting…');
+        try {
+          const codes = await loadLanguages(candidate);
+          if (thisSetup !== setupNumber) return;
+          close();
+          setHovered(null);
+          populateLanguages(codes);
+        } catch (error) {
+          if (thisSetup === setupNumber) feedback(error.message);
+          return;
+        }
+      } else {
+        close();
+        setHovered(null);
+      }
+      token = candidate;
+      languageLoad = token ? Promise.resolve() : null;
+      GM_setValue(tokenKey, token);
+      positionButton();
+      feedback(token ? 'Connected' : 'Disconnected');
+    }
+
+    return { configure, refresh: () => {
+      if (selectedImage || hoveredImage) schedulePlacement();
+    } };
+  }
+
   function manager(anchor, listScrollTop = 0) {
     const panel = popup(anchor, 'X Plus');
     const form = make('form', '', 'xcm-account-form');
@@ -1456,6 +1964,19 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       };
       allTab.append(allTabInput, document.createTextNode('Open profiles on All tab'));
       panel.append(allTab);
+    }
+
+    if (imageTranslator) {
+      const row = make('div', '', 'xcm-actions xcm-translator-setting');
+      const feedback = make('p');
+      feedback.setAttribute('role', 'status');
+      const configure = button('Set up image translation', async () => {
+        configure.disabled = true;
+        try { await imageTranslator.configure(message => { feedback.textContent = message; }); }
+        finally { configure.disabled = false; }
+      }, 'xcm-panel-button');
+      row.append(configure, feedback);
+      panel.append(row);
     }
 
     const handles = Object.keys(settings.accounts).sort();
@@ -3354,6 +3875,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     pending = false;
     mountLauncher();
     hideSuggestions();
+    imageTranslator?.refresh();
     try {
       profileAll?.sync(settings.defaultProfileAll === true);
     } catch (error) {
@@ -3466,6 +3988,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     document.head.append(style);
   }
 
+  const imageTranslator = typeof GM_xmlhttpRequest === 'function' && typeof IntersectionObserver === 'function'
+    && typeof ResizeObserver === 'function' ? installImageTranslator() : null;
   fixFlags();
   setInterval(schedule, 1800);
   schedule();
