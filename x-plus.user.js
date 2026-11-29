@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.22
+// @version      4.0.23
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -939,7 +939,7 @@
       border: 0; background: transparent; color: inherit; border-radius: 999px;
       font: inherit; line-height: 1; cursor: pointer; -webkit-appearance: none;
     }
-    :where(.xcm-trigger:not(.xcm-mirror)):hover, :where(.xcm-trigger:not(.xcm-mirror))[aria-expanded="true"] {
+    :where(.xcm-trigger):hover, :where(.xcm-trigger)[aria-expanded="true"] {
       background: color-mix(in srgb, currentColor 9%, transparent);
     }
     .xcm-trigger:focus-visible { outline: 2px dashed currentColor; outline-offset: 2px; }
@@ -955,22 +955,20 @@
       content: ""; position: absolute; width: .14em; height: .14em;
       top: .13em; right: .12em; background: currentColor;
     }
-    #xcm-launch.xcm-mirror { text-decoration: none; }
-    #xcm-launch.xcm-mirror .xcm-trigger-label { display: none; }
-    #xcm-launch.xcm-float {
-      position: fixed; left: 12px; bottom: 12px; z-index: 2147483646;
-      background: color-mix(in srgb, currentColor 12%, #000); color: #e7e9ea;
+    #xcm-launch {
+      position: fixed; right: var(--xcm-launch-right, 16px);
+      bottom: var(--xcm-launch-bottom, calc(76px + env(safe-area-inset-bottom, 0px)));
+      width: var(--xcm-launch-width, 56px); height: var(--xcm-launch-height, 56px);
+      box-sizing: border-box; padding: 0; z-index: 2147483646;
+      color: var(--xcm-launch-color, #e7e9ea);
+      background: var(--xcm-launch-background, #151515);
+      border: 1px solid var(--xcm-launch-border, #383838);
+      border-radius: var(--xcm-launch-radius, 16px);
     }
-    #xcm-launch:not(.xcm-mirror) {
-      min-height: 46px; align-self: flex-start; padding: 10px 12px;
-      font: 400 19px / 1.25 system-ui, sans-serif; white-space: nowrap;
+    #xcm-launch:hover, #xcm-launch[aria-expanded="true"] {
+      background: color-mix(in srgb, var(--xcm-launch-background, #151515), currentColor 10%);
     }
-    #xcm-launch:not(.xcm-mirror) .xcm-icon { font-size: 23px; }
-    #xcm-launch.xcm-icon-only .xcm-trigger-label, #xcm-launch.xcm-float .xcm-trigger-label { display: none; }
-    @media (max-width: 1264px) {
-      #xcm-launch .xcm-trigger-label { display: none; }
-      #xcm-launch:not(.xcm-mirror) { min-width: 46px; }
-    }
+    #xcm-launch .xcm-icon { font-size: 23px; }
     .xcm-post-trigger {
       width: 32px; height: 32px; padding: 0; flex: none; align-self: center;
       /* Like X's own header buttons, take no layout height so the name row keeps its size. */
@@ -1322,142 +1320,61 @@
     else manager(anchor);
   }
 
-  const ownLaunch = trigger('X Plus', toggleManager, 'xcm-nav-trigger');
-  ownLaunch.id = 'xcm-launch';
-  ownLaunch.append(make('span', 'X Plus', 'xcm-trigger-label'));
-  let launch = ownLaunch, launchRoot = ownLaunch, mirrored = null;
+  const launch = trigger('X Plus', toggleManager, 'xcm-floating-trigger');
+  launch.id = 'xcm-launch';
 
-  function navTarget(node) {
-    let url;
-    try {
-      url = new URL(node.getAttribute('href') ?? '', document.baseURI);
-    } catch {}
-    const label = node.getAttribute('aria-label') || node.getAttribute('title') || '';
-    if (/^\/(?:i\/)?grok(?:\/|$)/i.test(url?.pathname ?? '') || /(?:^|\.)grok\.com$/i.test(url?.hostname ?? '') || /^grok\b/i.test(label)) return 'grok';
-    if (/^\/(?:i\/chat|messages)(?:\/|$)/i.test(url?.pathname ?? '') || /^(?:chat|messages)\b/i.test(label)) return 'chat';
-    return null;
-  }
+  function floatingControls() {
+    const controls = [];
+    for (const node of document.querySelectorAll('button, [role="button"], a[href], [role="link"]')) {
+      if (node.closest('article, nav, [role="dialog"], .xcm-menu, #xcm-launch')) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 32 || rect.height < 32 || rect.width > 100 || rect.height > 100
+          || rect.right > innerWidth + 1 || rect.bottom > innerHeight + 1
+          || innerWidth - rect.right > 80 || innerHeight - rect.bottom > 220) continue;
+      const style = getComputedStyle(node);
+      if (style.visibility === 'hidden' || style.opacity === '0') continue;
+      let container = node;
+      while (container && getComputedStyle(container).position !== 'fixed') container = container.parentElement;
+      if (!container) continue;
 
-  function findGrokLink() {
-    const exact = document.querySelector('[data-testid="AppTabBar_Grok_Link"]');
-    if (exact) return exact;
-    // X's newer sidebar has no test ids; match Grok (or chat, as a fallback) by link or label,
-    // ignore anything inside posts, and prefer the leftmost visible match: the sidebar rail.
-    const found = { grok: [], chat: [] };
-    for (const node of document.querySelectorAll('a[href], [role="link"][aria-label], button[aria-label]')) {
-      if (node.closest('article, [role="dialog"], .xcm-menu, .xcm-mirror, #xcm-launch')) continue;
-      const kind = navTarget(node);
-      if (!kind) continue;
-      const box = node.getBoundingClientRect();
-      found[kind].push([box.width && box.height ? box.left : Infinity, node]);
+      const names = [node.getAttribute('aria-label'), node.getAttribute('title'),
+        node.getAttribute('data-testid'), node.getAttribute('href'),
+        container.getAttribute('data-testid')].join(' ');
+      const kind = /grok/i.test(names) ? 'grok' : /chat|messages|dmdrawer/i.test(names) ? 'chat' : '';
+      if (kind || node.querySelector('svg')) controls.push({ kind, rect, style });
     }
-    const list = found.grok.length ? found.grok : found.chat;
-    return list.sort((a, b) => a[0] - b[0])[0]?.[1];
-  }
-
-  function outerWrapper(node) {
-    // Climb single-child wrappers so the copy lands as a sibling tile, not inside Grok's tile.
-    let top = node;
-    for (let depth = 0; depth < 3; depth++) {
-      const parent = top.parentElement;
-      if (!parent || parent.children.length !== 1 || parent.matches('nav, header, ul, ol, body')) break;
-      top = parent;
-    }
-    return top;
-  }
-
-  function mirrorTile(grok) {
-    // X's newer sidebar draws icon-only tiles, so copy Grok's tile and swap in this script's icon.
-    const top = outerWrapper(grok);
-    const tile = grok.cloneNode(true);
-    for (const node of [tile, ...tile.querySelectorAll('*')]) {
-      for (const { name } of [...node.attributes]) {
-        if (name === 'id' || name === 'href' || name.startsWith('aria-') || name.startsWith('data-')) node.removeAttribute(name);
-      }
-    }
-    const svg = grok.querySelector('svg');
-    const icon = make('span', '', 'xcm-icon');
-    icon.setAttribute('aria-hidden', 'true');
-    if (svg) {
-      const box = svg.getBoundingClientRect();
-      icon.style.fontSize = Math.round(box.width || 24) + 'px';
-      icon.style.color = getComputedStyle(svg).color;
-      tile.querySelector('svg').replaceWith(icon);
-    } else {
-      tile.prepend(icon);
-    }
-    // An expanded sidebar shows "Grok" beside the icon; reuse that text slot for this label.
-    const walker = document.createTreeWalker(tile, NodeFilter.SHOW_TEXT);
-    const texts = [];
-    while (walker.nextNode()) if (walker.currentNode.textContent.trim()) texts.push(walker.currentNode);
-    texts.forEach((node, index) => index ? node.remove() : node.textContent = 'X Plus');
-    tile.id = 'xcm-launch';
-    tile.classList.add('xcm-mirror');
-    tile.setAttribute('role', 'button');
-    tile.tabIndex = 0;
-    tile.title = 'X Plus';
-    tile.setAttribute('aria-label', 'X Plus');
-    tile.setAttribute('aria-haspopup', 'dialog');
-    tile.setAttribute('aria-controls', 'xcm-menu');
-    tile.setAttribute('aria-expanded', 'false');
-    tile.addEventListener('click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      toggleManager(tile);
-    });
-    tile.addEventListener('keydown', event => {
-      if (event.key !== 'Enter' && event.key !== ' ') return;
-      event.preventDefault();
-      toggleManager(tile);
-    });
-    let root = tile;
-    for (let node = grok; node !== top; node = node.parentElement) {
-      const shell = node.parentElement.cloneNode(false);
-      for (const { name } of [...shell.attributes]) {
-        if (name === 'id' || name.startsWith('aria-') || name.startsWith('data-')) shell.removeAttribute(name);
-      }
-      shell.append(root);
-      root = shell;
-    }
-    return { tile, root, top };
+    return controls;
   }
 
   function mountLauncher() {
-    const grok = findGrokLink();
-    if (grok && !grok.matches('[data-testid]')) {
-      if (mirrored?.grok !== grok || !mirrored.root.isConnected || mirrored.top.previousElementSibling !== mirrored.root) {
-        if (menuAnchor === launch) close();
-        mirrored?.root.remove();
-        ownLaunch.remove();
-        const copy = mirrorTile(grok);
-        mirrored = { grok, ...copy };
-        copy.top.before(copy.root);
-        launch = copy.tile;
-        launchRoot = copy.root;
-      }
+    if (!launch.isConnected) document.body.append(launch);
+    const controls = floatingControls();
+    const aligned = (a, b) => Math.abs(a.right - b.right) < 8;
+    const above = (upper, lower) => aligned(upper.rect, lower.rect)
+      && upper.rect.bottom <= lower.rect.top && lower.rect.top - upper.rect.bottom <= 24;
+    const namedGrok = controls.find(control => control.kind === 'grok');
+    const chat = controls.find(control => control.kind === 'chat') || controls.find(control =>
+      !control.kind && (namedGrok ? above(namedGrok, control) : controls.some(upper =>
+        !upper.kind && Math.abs(upper.rect.width - control.rect.width) < 8 && above(upper, control))));
+    const grok = namedGrok || (chat && controls.find(control => !control.kind && above(control, chat)));
+    const anchor = grok || chat;
+    if (!anchor) {
+      launch.removeAttribute('style');
       return;
     }
-    if (mirrored) {
-      mirrored.root.remove();
-      mirrored = null;
-    }
-    launch = launchRoot = ownLaunch;
-    ownLaunch.classList.remove('xcm-float');
-    if (grok) {
-      ownLaunch.classList.toggle('xcm-icon-only', !grok.textContent.trim());
-      if (ownLaunch.nextElementSibling !== grok) grok.before(ownLaunch);
-      return;
-    }
-    // A recognized navigation item still provides access on layouts without Grok.
-    const bar = document.querySelector('header nav, nav[aria-label="Primary"], header[role="banner"], header');
-    const home = bar?.querySelector('[data-testid="AppTabBar_Home_Link"], a[href="/home"]');
-    if (home) {
-      if (ownLaunch.previousElementSibling !== home) home.after(ownLaunch);
-      return;
-    }
-    // No sidebar found: keep a small floating button so the settings stay reachable.
-    ownLaunch.classList.add('xcm-float');
-    if (ownLaunch.parentElement !== document.body) document.body.append(ownLaunch);
+
+    const { rect, style } = anchor;
+    const chatGap = grok && chat && aligned(rect, chat.rect) ? chat.rect.top - rect.bottom : 0;
+    const gap = chatGap > 0 && chatGap <= 24 ? chatGap : 12;
+    launch.style.setProperty('--xcm-launch-right', Math.max(0, innerWidth - rect.right) + 'px');
+    launch.style.setProperty('--xcm-launch-bottom', (innerHeight - rect.top + gap) + 'px');
+    launch.style.setProperty('--xcm-launch-width', rect.width + 'px');
+    launch.style.setProperty('--xcm-launch-height', rect.height + 'px');
+    launch.style.setProperty('--xcm-launch-color', style.color);
+    launch.style.setProperty('--xcm-launch-radius', style.borderRadius);
+    launch.style.setProperty('--xcm-launch-background',
+      style.backgroundColor === 'rgba(0, 0, 0, 0)' ? '' : style.backgroundColor);
+    launch.style.setProperty('--xcm-launch-border', style.borderTopStyle === 'solid' ? style.borderTopColor : '');
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
@@ -3112,7 +3029,8 @@
         console.warn('[X Plus]', error);
       }
     }
-    if (menu && !menuAnchor.isConnected) close();
+    if (menuAnchor === launch) position();
+    else if (menu && !menuAnchor.isConnected) close();
   }
 
   function schedule() {
@@ -3122,17 +3040,20 @@
   }
 
   document.addEventListener('click', event => {
-    if (!event.target.closest?.('.xcm-menu, .xcm-trigger, .xcm-mirror')) close();
+    if (!event.target.closest?.('.xcm-menu, .xcm-trigger')) close();
   });
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape') close(true);
   });
-  window.addEventListener('resize', position);
+  window.addEventListener('resize', () => {
+    mountLauncher();
+    position();
+  });
   window.addEventListener('scroll', position, { passive: true });
   new MutationObserver(records => {
     if (records.some(record => {
       const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
-      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-mirror, .xcm-thumbs, .xpa-tab, .xpa-status');
+      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-thumbs, .xpa-tab, .xpa-status');
     })) schedule();
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
