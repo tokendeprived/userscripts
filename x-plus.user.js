@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.23
+// @version      4.0.24
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -955,20 +955,29 @@
       content: ""; position: absolute; width: .14em; height: .14em;
       top: .13em; right: .12em; background: currentColor;
     }
+    #xcm-launch, .xcm-menu { color-scheme: light dark; }
+    #xcm-launch[data-xcm-theme="light"], .xcm-menu[data-xcm-theme="light"] { color-scheme: light; }
+    #xcm-launch[data-xcm-theme="dark"], .xcm-menu[data-xcm-theme="dark"] { color-scheme: dark; }
     #xcm-launch {
+      --xcm-dock-surface: var(--xcm-launch-background, light-dark(#fff, #151515));
+      --xcm-dock-ink: var(--xcm-launch-color, light-dark(#0f1419, #e7e9ea));
       position: fixed; right: var(--xcm-launch-right, 16px);
       bottom: var(--xcm-launch-bottom, calc(76px + env(safe-area-inset-bottom, 0px)));
       width: var(--xcm-launch-width, 56px); height: var(--xcm-launch-height, 56px);
       box-sizing: border-box; padding: 0; z-index: 2147483646;
-      color: var(--xcm-launch-color, #e7e9ea);
-      background: var(--xcm-launch-background, #151515);
-      border: 1px solid var(--xcm-launch-border, #383838);
+      color: var(--xcm-dock-ink); background: var(--xcm-dock-surface);
+      border: 1px solid var(--xcm-launch-border, light-dark(#d7dce0, #383838));
       border-radius: var(--xcm-launch-radius, 16px);
+      transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
     }
     #xcm-launch:hover, #xcm-launch[aria-expanded="true"] {
-      background: color-mix(in srgb, var(--xcm-launch-background, #151515), currentColor 10%);
+      background: color-mix(in srgb, var(--xcm-dock-surface), currentColor 8%);
     }
+    #xcm-launch[aria-expanded="true"] { border-color: light-dark(#126d63, #73d8c0); }
+    #xcm-launch:active { transform: scale(.94); }
+    #xcm-launch:focus-visible { outline: 2px solid light-dark(#126d63, #73d8c0); }
     #xcm-launch .xcm-icon { font-size: 23px; }
+    #xcm-launch .xcm-icon::after { background: light-dark(#126d63, #73d8c0); }
     .xcm-post-trigger {
       width: 32px; height: 32px; padding: 0; flex: none; align-self: center;
       /* Like X's own header buttons, take no layout height so the name row keeps its size. */
@@ -979,52 +988,75 @@
     .xcm-post-trigger.xcm-active .xcm-icon::after { background: #5eab84; }
 
     .xcm-menu {
-      --paper: #fbf8f0; --paper-2: #efe9da; --ink: #141414; --soft: #5b584f;
-      --sky: #9fd3f5; --butter: #f6d98c; --mint: #b5e3c3;
-      position: fixed; z-index: 2147483647; width: min(320px, calc(100vw - 24px));
-      max-height: calc(100vh - 24px); overflow-y: auto; box-sizing: border-box;
-      background: var(--paper); color: var(--ink); border: 2px solid var(--ink);
-      box-shadow: 5px 5px 0 #141414;
-      font: 13px / 1.45 "Space Mono", ui-monospace, "Cascadia Mono", Menlo, monospace;
+      --paper: light-dark(#fbfaf7, #171b1d);
+      --paper-2: light-dark(#f0f2ef, #23292c);
+      --ink: light-dark(#17201f, #eef2f0);
+      --soft: light-dark(#505d59, #b2bfba);
+      --line: light-dark(#d6deda, #394844);
+      --accent: light-dark(#126d63, #73d8c0);
+      --accent-bg: light-dark(#dceee8, #24423a);
+      position: fixed; z-index: 2147483647; width: min(360px, calc(100vw - 20px));
+      max-height: calc(100dvh - 20px); overflow: hidden; box-sizing: border-box;
+      display: flex; flex-direction: column; background: var(--paper); color: var(--ink);
+      border: 1px solid var(--line); border-radius: 14px;
+      box-shadow: 0 10px 32px #0003;
+      font: 13px / 1.4 system-ui, sans-serif;
+    }
+    .xcm-menu-opening { animation: xcm-menu-in 140ms ease-out both; }
+    @keyframes xcm-menu-in {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #xcm-launch { transition: none; }
+      #xcm-launch:active { transform: none; }
+      .xcm-menu-opening { animation: none; }
     }
     .xcm-menu *, .xcm-menu *::before, .xcm-menu *::after { box-sizing: border-box; }
     .xcm-menu:focus { outline: none; }
-    .xcm-menu :focus-visible { outline: 2px dashed var(--ink); outline-offset: 2px; }
+    .xcm-menu :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
     .xcm-titlebar {
       display: flex; align-items: center; gap: 10px; justify-content: space-between;
-      padding: 7px 10px; background: var(--sky); border-bottom: 2px solid var(--ink);
+      flex: none; padding: 10px 14px; border-bottom: 1px solid var(--line);
     }
-    .xcm-titlebar strong { font-weight: 700; overflow-wrap: anywhere; }
-    .xcm-panel { display: grid; gap: 12px; padding: 12px; }
+    .xcm-titlebar strong { font-size: 15px; overflow-wrap: anywhere; }
+    .xcm-panel { display: flex; flex-direction: column; gap: 10px; padding: 14px; min-height: 0; overflow: auto; }
     .xcm-panel p { margin: 0; color: var(--soft); }
     .xcm-panel label { display: flex; align-items: center; gap: 8px; }
-    .xcm-panel input { accent-color: #166d66; }
+    .xcm-panel input { accent-color: var(--accent); }
     .xcm-panel input[type="checkbox"] { width: 16px; height: 16px; margin: 0; }
     .xcm-panel input[type="range"] { width: 100%; margin: 0; }
     .xcm-size output { margin-left: auto; white-space: nowrap; }
     .xcm-account-form, .xcm-actions, .xcm-account-row { display: flex; align-items: center; gap: 8px; }
     .xcm-account-form input {
-      min-width: 0; flex: 1; height: 32px; border: 1px solid var(--ink);
-      padding: 4px 6px; color: var(--ink); background: white; font: inherit;
+      min-width: 0; flex: 1; height: 34px; border: 1px solid var(--line); border-radius: 8px;
+      padding: 5px 9px; color: var(--ink); background: var(--paper-2); font: inherit;
     }
-    .xcm-accounts { display: grid; gap: 7px; }
-    .xcm-account-row { justify-content: space-between; }
-    .xcm-account-row > .xcm-handle { flex: 1; justify-content: flex-start; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .xcm-accounts {
+      display: grid; align-content: start;
+      block-size: clamp(7rem, 27dvh, 14rem); min-block-size: 5rem; overflow-y: auto;
+      overscroll-behavior-y: contain; scrollbar-gutter: stable;
+      border: 1px solid var(--line); border-radius: 10px; background: var(--paper-2);
+    }
+    .xcm-accounts > p { padding: 12px; }
+    .xcm-account-row { justify-content: space-between; padding: 6px; }
+    .xcm-account-row + .xcm-account-row { border-top: 1px solid var(--line); }
+    .xcm-account-row > .xcm-handle { flex: 1; display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; white-space: nowrap; }
     .xcm-account-row label { gap: 4px; font-size: 12px; white-space: nowrap; }
     .xcm-account-row input[type="checkbox"] { width: 14px; height: 14px; }
-    .xcm-count { font-weight: 700; color: var(--ink) !important; }
-    .xcm-paused { padding: 6px 8px; background: var(--butter); border: 1px solid var(--ink); }
+    .xcm-count { font-weight: 650; color: var(--ink) !important; }
+    .xcm-paused { padding: 6px 8px; background: var(--accent-bg); border-radius: 8px; }
     .xcm-actions { flex-wrap: wrap; }
     .xcm-panel-button {
       display: inline-flex; align-items: center; justify-content: center;
-      min-height: 28px; margin: 0 2px 2px 0; padding: 4px 7px;
-      border: 1px solid var(--ink); background: var(--paper-2); color: var(--ink);
-      box-shadow: 2px 2px 0 var(--ink); font: inherit; cursor: pointer;
+      min-height: 30px; padding: 4px 8px; border: 1px solid transparent; border-radius: 7px;
+      background: var(--paper-2); color: var(--ink); font: inherit; cursor: pointer;
     }
-    .xcm-primary { background: var(--mint); }
-    .xcm-panel-button:hover { background: var(--butter); }
-    .xcm-panel-button:active { box-shadow: none; transform: translate(2px, 2px); }
-    .xcm-dismiss { min-height: 24px; min-width: 24px; padding: 0; background: var(--paper); }
+    .xcm-primary { background: var(--accent-bg); color: var(--accent); font-weight: 650; }
+    .xcm-panel-button:hover { background: color-mix(in srgb, var(--paper-2), currentColor 10%); }
+    .xcm-panel-button:active { background: color-mix(in srgb, var(--paper-2), currentColor 16%); }
+    .xcm-dismiss { min-height: 26px; min-width: 26px; padding: 0; font-size: 17px; }
+
   `);
 
   function make(tag, text, className) {
@@ -1115,10 +1147,12 @@
   }
 
   function popup(anchor, title) {
+    const opening = !menu;
     close();
     menuAnchor = anchor;
     anchor.setAttribute('aria-expanded', 'true');
-    menu = make('div', '', 'xcm-menu');
+    menu = make('div', '', opening ? 'xcm-menu xcm-menu-opening' : 'xcm-menu');
+    menu.dataset.xcmTheme = launch.dataset.xcmTheme || '';
     menu.id = 'xcm-menu';
     menu.setAttribute('role', 'dialog');
     menu.setAttribute('aria-labelledby', 'xcm-title');
@@ -1144,11 +1178,12 @@
     }
     const rect = menuAnchor.getBoundingClientRect();
     const gutter = 10, gap = 8;
-    const side = rect.right + gap + menu.offsetWidth + gutter <= innerWidth;
-    const left = side ? rect.right + gap : rect.left;
-    const top = side || rect.bottom + gap + menu.offsetHeight > innerHeight - gutter
-      ? (side ? rect.top : rect.top - gap - menu.offsetHeight)
-      : rect.bottom + gap;
+    const alongsideDock = menuAnchor === launch && rect.left >= menu.offsetWidth + gap + gutter;
+    const right = rect.right + gap + menu.offsetWidth + gutter <= innerWidth;
+    const above = rect.bottom + gap + menu.offsetHeight > innerHeight - gutter;
+    const left = alongsideDock ? rect.left - gap - menu.offsetWidth : (right ? rect.right + gap : rect.left);
+    const top = alongsideDock ? rect.bottom - menu.offsetHeight : (right ? rect.top
+      : above ? rect.top - gap - menu.offsetHeight : rect.bottom + gap);
     menu.style.left = Math.max(gutter, Math.min(left, innerWidth - menu.offsetWidth - gutter)) + 'px';
     menu.style.top = Math.max(gutter, Math.min(top, innerHeight - menu.offsetHeight - gutter)) + 'px';
   }
@@ -1158,7 +1193,7 @@
     menu?.focus({ preventScroll: true });
   }
 
-  function edit(handle, anchor, fromManager = false) {
+  function edit(handle, anchor, fromManager = false, listScrollTop = menu?.querySelector('.xcm-accounts')?.scrollTop ?? 0) {
     const panel = popup(anchor, '@' + handle);
     const current = stored(handle);
     if (settings.paused) panel.append(make('p', 'All layouts are paused. Resume them from Accounts.', 'xcm-paused'));
@@ -1195,19 +1230,19 @@
     actions.append(
       button('Both', () => {
         save(handle, { ...current, photo: true, preview: true });
-        edit(handle, anchor, fromManager);
+        edit(handle, anchor, fromManager, listScrollTop);
       }, 'xcm-panel-button xcm-primary'),
       button('Normal layout', () => {
         save(handle, { ...current, photo: false, preview: false });
-        edit(handle, anchor, fromManager);
+        edit(handle, anchor, fromManager, listScrollTop);
       })
     );
-    if (fromManager || anchor === launch) actions.append(button('All accounts', () => manager(anchor)));
+    if (fromManager || anchor === launch) actions.append(button('All accounts', () => manager(anchor, listScrollTop)));
     panel.append(sliderLabel, size, actions);
     show();
   }
 
-  function manager(anchor) {
+  function manager(anchor, listScrollTop = 0) {
     const panel = popup(anchor, 'X Plus');
     const form = make('form', '', 'xcm-account-form');
     const input = make('input');
@@ -1278,11 +1313,15 @@
     }
 
     const handles = Object.keys(settings.accounts).sort();
+    const count = make('p', handles.length + (handles.length === 1 ? ' account' : ' accounts'), 'xcm-count');
+    count.id = 'xcm-account-count';
+    const rows = make('div', '', 'xcm-accounts');
+    rows.tabIndex = 0;
+    rows.setAttribute('role', 'region');
+    rows.setAttribute('aria-labelledby', count.id);
     if (!handles.length) {
-      panel.append(make('p', 'No accounts yet. Add one above or use the media icon on a post.'));
+      rows.append(make('p', 'No accounts yet. Add one above or use the media icon on a post.'));
     } else {
-      panel.append(make('p', handles.length + (handles.length === 1 ? ' account' : ' accounts'), 'xcm-count'));
-      const rows = make('div', '', 'xcm-accounts');
       for (const handle of handles) {
         const row = make('div', '', 'xcm-account-row');
         const current = stored(handle);
@@ -1303,15 +1342,20 @@
         });
         const remove = button('×', () => {
           save(handle, { photo: false, preview: false });
-          manager(anchor);
+          const nextHandle = (row.nextElementSibling || row.previousElementSibling)?.querySelector('.xcm-handle').textContent;
+          manager(anchor, rows.scrollTop);
+          const list = menu.querySelector('.xcm-accounts');
+          const next = [...list.querySelectorAll('.xcm-handle')].find(control => control.textContent === nextHandle);
+          (next || list).focus({ preventScroll: true });
         }, 'xcm-panel-button xcm-dismiss');
         remove.title = 'Remove @' + handle;
         remove.setAttribute('aria-label', 'Remove @' + handle);
         row.append(name, ...toggles, remove);
         rows.append(row);
       }
-      panel.append(rows);
     }
+    panel.append(count, rows);
+    rows.scrollTop = listScrollTop;
     show();
   }
 
@@ -1346,6 +1390,24 @@
     return controls;
   }
 
+  function surfaceTheme(style) {
+    const scheme = style.colorScheme;
+    if (scheme === 'light' || scheme === 'dark') return scheme;
+    const background = style.backgroundColor.match(/^rgba?\(([^)]+)\)$/);
+    if (!background) return '';
+    const [r, g, b, alpha = 1] = background[1].split(',').map(Number);
+    if (!alpha) return '';
+    return (r * .2126 + g * .7152 + b * .0722 < 128) ? 'dark' : 'light';
+  }
+
+  function syncTheme(dockStyle) {
+    const theme = surfaceTheme(getComputedStyle(document.body))
+      || surfaceTheme(getComputedStyle(document.documentElement))
+      || (dockStyle ? surfaceTheme(dockStyle) : '');
+    if (launch.dataset.xcmTheme !== theme) launch.dataset.xcmTheme = theme;
+    if (menu && menu.dataset.xcmTheme !== theme) menu.dataset.xcmTheme = theme;
+  }
+
   function mountLauncher() {
     if (!launch.isConnected) document.body.append(launch);
     const controls = floatingControls();
@@ -1358,6 +1420,7 @@
         !upper.kind && Math.abs(upper.rect.width - control.rect.width) < 8 && above(upper, control))));
     const grok = namedGrok || (chat && controls.find(control => !control.kind && above(control, chat)));
     const anchor = grok || chat;
+    syncTheme(anchor?.style);
     if (!anchor) {
       launch.removeAttribute('style');
       return;
@@ -3059,6 +3122,11 @@
     subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label', 'data-active', 'aria-selected'],
   });
+  const themeObserver = new MutationObserver(schedule);
+  for (const node of [document.body, document.documentElement]) {
+    themeObserver.observe(node, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+  }
+
   function nativeFlags() {
     // Windows draws flags as two grey letters; a colored pixel means the system font has real flags.
     const canvas = document.createElement('canvas');
