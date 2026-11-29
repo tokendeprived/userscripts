@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.27
+// @version      4.0.28
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1080,6 +1080,42 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     #xcm-launch:focus-visible { outline: 2px solid light-dark(#126d63, #73d8c0); }
     .xcm-launch-mark { font: 650 23px / 1 system-ui, sans-serif; letter-spacing: -.05em; }
     .xcm-launch-mark span { color: light-dark(#126d63, #73d8c0); }
+    .xcm-dock-mount { display: contents; }
+    .xcm-dock-window {
+      position: absolute; inset: auto var(--xcm-dock-end) var(--xcm-dock-bottom) auto;
+      pointer-events: auto; box-sizing: border-box; overflow: hidden;
+      width: var(--xcm-dock-size); height: var(--xcm-dock-size);
+      border-radius: var(--xcm-dock-radius, 22px);
+      corner-shape: var(--xcm-dock-corners, round);
+      color: var(--xcm-dock-color); background: var(--xcm-dock-background);
+      box-shadow: var(--xcm-dock-shadow);
+      transition: width 200ms ease-in-out, height 200ms ease-in-out;
+    }
+    .xcm-dock-window::after {
+      content: ""; pointer-events: none; position: absolute; inset: 0;
+      border: var(--xcm-dock-border, 1px solid #8884);
+      border-radius: inherit; corner-shape: inherit;
+    }
+    .xcm-dock-window[hidden],
+    [data-slot="xds-dock"]:has(> [data-slot="xds-dock-window"]:is([data-open], [data-ending-style])) > .xcm-dock-mount {
+      display: none;
+    }
+    .xcm-dock-window[data-xcm-expanded] {
+      width: min(384px, var(--xcm-dock-width));
+      height: min(500px, var(--xcm-dock-room, 500px));
+      border-radius: 22px; corner-shape: round;
+    }
+    .xcm-dock-window > #xcm-launch {
+      position: absolute; inset: auto 0 0 auto; z-index: auto;
+      width: var(--xcm-dock-size); height: var(--xcm-dock-size);
+      border: 0; border-radius: inherit; corner-shape: inherit;
+      box-shadow: none; color: inherit; background: transparent;
+      transform: none; transition: background-color 140ms ease;
+    }
+    .xcm-dock-window > #xcm-launch:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+    .xcm-dock-window > #xcm-launch:active { background: color-mix(in srgb, currentColor 14%, transparent); }
+    .xcm-dock-window > #xcm-launch:focus-visible { outline-offset: -3px; }
+    .xcm-dock-window[data-xcm-expanded] > #xcm-launch { visibility: hidden; }
     .xcm-post-trigger {
       width: 32px; height: 32px; padding: 0; flex: none; align-self: center;
       /* Like X's own header buttons, take no layout height so the name row keeps its size. */
@@ -1120,6 +1156,22 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     .xcm-dock-menu .xcm-accounts { flex: 1 1 0; background: var(--paper); }
     .xcm-dock-menu .xcm-account-row { padding: 8px 6px 8px 10px; }
     .xcm-dock-menu .xcm-handle { background: transparent; font-weight: 600; }
+    .xcm-dock-window > .xcm-dock-menu {
+      position: absolute; right: 0; bottom: 0; z-index: auto;
+      width: min(384px, var(--xcm-dock-width));
+      height: min(500px, var(--xcm-dock-room, 500px));
+      max-height: none; border: 0; border-radius: 0; box-shadow: none;
+      --paper: var(--xcm-dock-background);
+      --ink: var(--xcm-dock-color);
+      font-family: inherit;
+    }
+    .xcm-dock-window > .xcm-menu-opening {
+      animation: none;
+      transition: opacity 180ms ease-out;
+    }
+    @starting-style {
+      .xcm-dock-window > .xcm-menu-opening { opacity: 0; }
+    }
     .xcm-menu-opening { animation: xcm-menu-in 180ms cubic-bezier(.2,.75,.25,1) both; }
     @keyframes xcm-menu-in {
       from { opacity: 0; transform: translateY(6px) scale(.97); }
@@ -1128,6 +1180,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     @media (prefers-reduced-motion: reduce) {
       #xcm-launch { transition: none; }
       .xcm-menu-opening { animation: none; }
+      .xcm-dock-window, .xcm-dock-window > #xcm-launch,
+      .xcm-dock-window > .xcm-menu-opening { transition: none; }
     }
     .xcm-menu *, .xcm-menu *::before, .xcm-menu *::after { box-sizing: border-box; }
     .xcm-menu:focus { outline: none; }
@@ -1260,11 +1314,13 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   function close(restoreFocus = false) {
     if (!menu) return;
     const closing = menu;
+    const inDock = closing.parentElement === dockWindow;
+    if (inDock) dockWindow.removeAttribute('data-xcm-expanded');
     menuAnchor.setAttribute('aria-expanded', 'false');
     if (restoreFocus && menuAnchor.isConnected && !menuAnchor.hidden) menuAnchor.focus({ preventScroll: true });
     menu = menuAnchor = null;
 
-    if (!restoreFocus || !closing.animate || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    if (inDock || !restoreFocus || !closing.animate || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       closing.remove();
       return;
     }
@@ -1309,7 +1365,12 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     bar.append(heading, dismiss);
     const panel = make('div', '', 'xcm-panel');
     menu.append(bar, panel);
-    document.body.append(menu);
+    if (anchor === launch && launch.parentElement === dockWindow && !dockWindow.hidden) {
+      dockWindow.setAttribute('data-xcm-expanded', '');
+      dockWindow.append(menu);
+    } else {
+      document.body.append(menu);
+    }
     return panel;
   }
 
@@ -1322,6 +1383,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     const rect = menuAnchor.getBoundingClientRect();
     const gutter = 10, gap = 8;
     if (menuAnchor === launch) {
+      if (menu.parentElement === dockWindow) return;
       const edge = menuAnchor.hidden ? innerWidth - gutter : rect.right;
       const base = menuAnchor.hidden ? innerHeight - gutter : rect.top - gap;
       menu.style.setProperty('--xcm-dock-panel-height', Math.max(0, base - gutter) + 'px');
@@ -2038,6 +2100,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   launchMark.setAttribute('aria-hidden', 'true');
   launchMark.append(make('span', '+'));
   launch.replaceChildren(launchMark);
+  const dockMount = make('div', '', 'xcm-dock-mount');
+  const dockWindow = make('div', '', 'xcm-dock-window');
+  dockMount.append(dockWindow);
   let nativeDock = [];
   let dockPage = location.pathname;
   let activeDockControl;
@@ -2143,8 +2208,74 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     if (menu && menu.dataset.xcmTheme !== theme) menu.dataset.xcmTheme = theme;
   }
 
+  function setDockStyle(property, value) {
+    if (dockWindow.style.getPropertyValue(property) !== value) dockWindow.style.setProperty(property, value);
+  }
+
+  function mountXdsLauncher() {
+    const dock = document.querySelector('[data-slot="xds-dock"]');
+    const grok = [...(dock?.querySelectorAll(':scope > [data-slot="xds-dock-window"]') ?? [])].find(item =>
+      /grok/i.test(item.querySelector('[data-slot="xds-dock-launcher"]')?.getAttribute('aria-label') ?? ''));
+    if (!dock || !grok) return false;
+
+    const bounds = dock.getBoundingClientRect();
+    const expanded = dock.querySelector(':scope > [data-slot="xds-dock-window"]:is([data-open], [data-ending-style])');
+    const rect = grok.getBoundingClientRect();
+    const face = getComputedStyle(grok);
+    const size = parseFloat(face.width) || rect.width;
+    const gap = parseFloat(getComputedStyle(dock).rowGap) || 12;
+    const room = Math.floor(rect.top - gap - bounds.top);
+    if (expanded || !grok.hasAttribute('data-closed') || !bounds.width || !rect.height
+        || size < 32 || size > 100 || room < size) {
+      if (menu?.parentElement === dockWindow) close();
+      dockWindow.hidden = true;
+      launch.hidden = true;
+      return true;
+    }
+
+    // Keep our window out of X's flex sizing. Native drawers measure the dock's children.
+    const end = bounds.right - rect.right;
+    setDockStyle('--xcm-dock-end', end + 'px');
+    setDockStyle('--xcm-dock-bottom', (bounds.bottom - rect.top + gap) + 'px');
+    setDockStyle('--xcm-dock-room', room + 'px');
+    setDockStyle('--xcm-dock-width', Math.floor(bounds.width - end) + 'px');
+    setDockStyle('--xcm-dock-size', size + 'px');
+    setDockStyle('--xcm-dock-radius', face.borderRadius);
+    setDockStyle('--xcm-dock-corners', face.getPropertyValue('corner-shape'));
+    setDockStyle('--xcm-dock-color', face.color);
+    setDockStyle('--xcm-dock-background', face.backgroundColor);
+    setDockStyle('--xcm-dock-shadow', face.boxShadow);
+    if (window.CSS?.supports('selector(::after)')) {
+      const border = getComputedStyle(grok, '::after');
+      if (parseFloat(border.borderTopWidth)) setDockStyle('--xcm-dock-border', border.borderTop);
+    }
+    syncTheme(face);
+    if (dockMount.parentElement !== dock || dockMount.nextElementSibling !== grok) dock.insertBefore(dockMount, grok);
+    if (launch.parentElement !== dockWindow) dockWindow.prepend(launch);
+    dockWindow.hidden = false;
+    launch.hidden = false;
+    return true;
+  }
+
   function mountLauncher() {
+    if (dockPage !== location.pathname) {
+      hideLauncher();
+      dockPage = location.pathname;
+      activeDockControl = null;
+      observedDockPanel = false;
+    }
     if (!launch.isConnected) document.body.append(launch);
+    if (mountXdsLauncher()) {
+      nativeDock = [];
+      activeDockControl = null;
+      observedDockPanel = false;
+      return;
+    }
+    if (launch.parentElement === dockWindow) {
+      if (menu?.parentElement === dockWindow) close();
+      document.body.append(launch);
+    }
+    dockMount.remove();
     const controls = floatingControls();
     const aligned = (a, b) => Math.abs(a.right - b.right) < 8;
     const above = (upper, lower) => aligned(upper.rect, lower.rect)
@@ -2154,12 +2285,6 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       !control.kind && (namedGrok ? above(namedGrok, control) : controls.some(upper =>
         !upper.kind && Math.abs(upper.rect.width - control.rect.width) < 8 && above(upper, control))));
     const grok = namedGrok || (chat && controls.find(control => !control.kind && above(control, chat)));
-    if (dockPage !== location.pathname) {
-      hideLauncher();
-      dockPage = location.pathname;
-      activeDockControl = null;
-      observedDockPanel = false;
-    }
     nativeDock = [grok?.node, chat?.node].filter(Boolean);
     const dockExpanded = dockPanelOpen(activeDockControl ? [...nativeDock, activeDockControl] : nativeDock);
     if (activeDockControl) {
@@ -3933,11 +4058,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   new MutationObserver(records => {
     if (records.some(record => {
       const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
-      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-thumbs, .xpa-tab, .xpa-status');
+      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-dock-window, .xcm-thumbs, .xpa-tab, .xpa-status');
     })) schedule();
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
-    attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label', 'aria-controls', 'data-active', 'aria-selected', 'aria-expanded', 'aria-pressed', 'hidden', 'aria-hidden'],
+    attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label', 'aria-controls', 'data-active', 'data-open', 'data-closed', 'data-ending-style', 'aria-selected', 'aria-expanded', 'aria-pressed', 'hidden', 'aria-hidden'],
   });
   const themeObserver = new MutationObserver(schedule);
   for (const node of [document.body, document.documentElement]) {
