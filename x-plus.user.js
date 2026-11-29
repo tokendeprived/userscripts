@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.21
+// @version      4.0.22
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and country flag emoji on Windows.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1250,7 +1250,7 @@
       GM_setValue(KEY, settings);
       fixFlags();
     };
-    flags.append(flagsInput, document.createTextNode('Show country flag emoji'));
+    flags.append(flagsInput, document.createTextNode('Fix flags and missing symbols'));
     panel.append(flags);
 
     const suggestions = make('label');
@@ -1833,8 +1833,9 @@
       }
       .xpa-native-hidden { display:none !important; }
       .xpa-inline-loader { position:fixed !important; left:0 !important; right:auto !important; bottom:auto !important;
-        top:var(--xpa-loader-top, 100vh) !important; width:min(100vw,600px) !important; height:auto !important;
-        overflow:visible !important; overflow-anchor:none; opacity:0 !important;
+        top:var(--xpa-loader-top, 0px) !important; width:min(100vw,600px) !important; height:auto !important;
+        max-height:calc(100dvh - var(--xpa-loader-top, 0px)) !important;
+        overflow:clip !important; contain:paint; overflow-anchor:none; opacity:0 !important;
         pointer-events:none !important; z-index:-1 !important; }
       .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
         opacity:0; pointer-events:none; border:0; z-index:-1; }
@@ -1843,8 +1844,6 @@
       .xpa-entries > li:has(> .xpa-native-mount) { position:relative; }
       .xpa-awaiting-native:not(.xpa-native-ready) { height:0; }
       .xpa-awaiting-native.xpa-native-skip { display:none; }
-      .xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip) ~ li { height:0 !important; padding:0 !important;
-        border:0 !important; overflow:hidden !important; opacity:0 !important; pointer-events:none !important; }
       .xpa-native-status { display:none; padding:16px; justify-content:center; }
       .xpa-entries:has(.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)) + .xpa-native-status { display:flex; }
       .xpa-spinner { width:26px; height:26px; box-sizing:border-box; border-radius:50%;
@@ -2261,7 +2260,7 @@
       // Leave an overlap so the virtualizer mounts the rows between pagination points.
       if (top < bottom - 4) return Math.min(bottom, top + Math.max(1, Math.floor(viewport / 2)));
       if (resweep) return 0;
-      return waiting ? Math.max(0, bottom - 120) : top;
+      return top;
     }
 
     function missingNativeRow(current, name) {
@@ -2280,7 +2279,7 @@
 
     function scrollInlineTimeline(current, name, timeline, waiting) {
       const feed = current.feeds[name];
-      const height = timeline.getBoundingClientRect().height;
+      const height = Math.max(timeline.scrollHeight, timeline.getBoundingClientRect().height);
       const viewport = innerHeight;
       if (feed.inlineSweep?.timeline !== timeline) {
         feed.inlineSweep = { timeline, height: null };
@@ -2293,7 +2292,6 @@
       const next = advanceNativeList(top, height, viewport, waiting, resweep);
       feed.inlineOffset = next;
       placeInlineTimeline(timeline, next);
-      if (waiting && next === top) pageWindow.dispatchEvent(new pageWindow.Event('scroll'));
       return next !== top;
     }
 
@@ -2309,12 +2307,11 @@
       if (!native?.timeline?.isConnected || native.key !== current.key) return;
       maskInlineTimeline(current, native.timeline);
       const name = nativeFeedName();
-      if (name) placeInlineTimeline(native.timeline, current.feeds[name]?.inlineOffset ?? 0);
       if (current.switching) {
         const { previous, at, y } = current.switching;
         if (native.timeline === previous && Date.now() - at < 900) return;
         current.switching = null;
-        window.scrollTo(0, y);
+        if (y !== null && Math.abs(scrollY - y) > 1) window.scrollTo(0, y);
       }
       if (name && harvestDom(current, name, native.timeline)) {
         render(current);
@@ -2767,8 +2764,11 @@
           emptyPages: 0, deadline: Date.now() + 20000, domCache: nativePosts.feeds[name], hasNativeDom: false,
         }];
       }));
+      let lastScrollY = scrollY;
       const onScroll = () => {
-        if (shouldLoadMore(active)) loadMore(active);
+        const scrollingUp = scrollY < lastScrollY;
+        lastScrollY = scrollY;
+        if (!scrollingUp && shouldLoadMore(active)) loadMore(active);
       };
       const active = {
         handle: current.handle, key: current.key,
@@ -2973,7 +2973,11 @@
     }, true);
 
     for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
-      window.addEventListener(type, () => { if (view) view.restore = null; }, { passive: true });
+      window.addEventListener(type, () => {
+        if (!view) return;
+        view.restore = null;
+        if (view.switching) view.switching.y = null;
+      }, { passive: true });
     }
 
     if (typeof onNavigate === 'function') {
@@ -3151,29 +3155,29 @@
   }
 
   function applyFlagFont(data) {
-    document.getElementById('xcm-flags')?.remove();
-    const flagFace = 'src: url(data:font/woff2;base64,' + data + ') format("woff2"); font-weight: 100 900; font-display: swap;'
-      + ' unicode-range: U+1F1E6-1F1FF, U+1F3F4, U+E0062-E007F;';
-    // X's font list reaches these system fonts before any emoji font, and Segoe UI draws
-    // flags as letters. Each family is redefined as its own local faces plus a flags-only face.
-    const families = {
-      'Segoe UI': [[300, 'Segoe UI Light'], [400, 'Segoe UI'], [600, 'Segoe UI Semibold'], [700, 'Segoe UI Bold'], [900, 'Segoe UI Black']],
-      'Segoe UI Emoji': [['100 900', 'Segoe UI Emoji']],
-      Arial: [[400, 'Arial'], [700, 'Arial Bold'], [900, 'Arial Black']],
-      Helvetica: [['100 900', 'Helvetica']],
-      Roboto: [['100 900', 'Roboto']],
-    };
-    const css = [];
-    for (const [family, faces] of Object.entries(families)) {
-      for (const [weight, local] of faces) {
-        css.push(`@font-face { font-family: "${family}"; src: local("${local}"); font-weight: ${weight}; }`);
-      }
-      css.push(`@font-face { font-family: "${family}"; ${flagFace} }`);
+    let style = document.getElementById('xcm-flags');
+    if (!style) {
+      style = make('style');
+      style.id = 'xcm-flags';
+      document.head.append(style);
     }
-    const style = make('style');
-    style.id = 'xcm-flags';
-    style.textContent = css.join('\n');
-    document.head.append(style);
+    const flags = data ? `
+      @font-face {
+        font-family:"X Plus Flags";
+        src:url(data:font/woff2;base64,${data}) format("woff2");
+        font-weight:100 900; font-display:swap;
+        unicode-range:U+1F1E6-1F1FF, U+1F3F4, U+E0062-E007F;
+      }` : '';
+    const text = ':is([data-testid="tweetText"], [data-testid="User-Name"], [data-testid="UserName"], '
+      + '[data-testid="UserDescription"], [data-testid="UserCell"], article div[lang][dir])';
+    style.textContent = `${flags}
+      ${text}, ${text} :where(span,a,div,p,strong,em) {
+        font-family:${data ? '"X Plus Flags", ' : ''} TwitterChirp, Chirp, -apple-system, BlinkMacSystemFont,
+          "Segoe UI", Roboto, Helvetica, Arial, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji",
+          "Segoe UI Symbol", "Apple Symbols", "Noto Sans Symbols 2", "Cambria Math", "STIX Two Math",
+          sans-serif !important;
+      }
+    `;
   }
 
   function fixFlags() {
@@ -3181,7 +3185,9 @@
       document.getElementById('xcm-flags')?.remove();
       return;
     }
-    if (document.getElementById('xcm-flags') || nativeFlags()) return;
+    if (document.getElementById('xcm-flags')) return;
+    applyFlagFont();
+    if (nativeFlags()) return;
     const cached = GM_getValue(FLAG_FONT_KEY, null);
     if (cached?.url === FLAG_FONT_URL && cached.data) {
       applyFlagFont(cached.data);
