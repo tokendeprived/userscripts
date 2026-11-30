@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.39
+// @version      4.0.40
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -3286,23 +3286,69 @@ https://github.com/nitotm/efficient-language-detector-js
     previous?.text?.classList.remove('xcm-text');
   }
 
-  function shiftToCenter(element, measured, target) {
+  function shiftToCenter(element, have, want) {
     // Shifts accumulate in a data attribute so repeated scans settle instead of drifting.
-    const want = target?.getBoundingClientRect(), have = measured?.getBoundingClientRect();
-    if (!want?.height || !have?.height) return;
+    if (!want?.height || !have?.height) return false;
     const current = Number(element.dataset.xcmShift) || 0;
     const shift = Math.round((current + (want.top + want.height / 2) - (have.top + have.height / 2)) * 4) / 4;
-    if (Math.abs(shift - current) < .25) return;
-    element.dataset.xcmShift = shift;
-    element.style.translate = shift ? '0 ' + shift + 'px' : '';
+    if (Math.abs(shift - current) >= .25) {
+      element.dataset.xcmShift = shift;
+      element.style.translate = shift ? '0 ' + shift + 'px' : '';
+    }
+    return true;
   }
 
+  // Lining the media icon up needs element positions. Reading a position right after a style write
+  // makes the browser lay out the whole page again, so doing it post by post on every scan stalled
+  // scrolling and opening posts. Now each control is aligned once per spot, reads are batched before
+  // writes, and headers built the same way (same classes) reuse one measured shift, so a feed that X
+  // rebuilds on Back is aligned without reading any positions at all.
+  const alignQueue = [];
+  const alignedAt = new WeakMap();
+  let alignEpoch = 0;
+  let shapeShifts = new Map();
+  let shapeEpoch = 0;
+  const headerShape = (control, target) => [control.className, control.parentElement?.className,
+    control.previousElementSibling?.className, target.parentElement?.className, target.getAttribute('viewBox')].join('|');
   function placePostControl(post, control) {
     const reference = insertPostControl(post, control);
     if (!reference) return;
     const referenceIcon = reference.querySelector('svg') ?? reference;
-    // Line the media icon up with the drawn ⋯ / Grok icon beside it.
-    shiftToCenter(control, control.querySelector('.xcm-icon'), referenceIcon);
+    const last = alignedAt.get(control);
+    if (last && last.epoch === alignEpoch && last.target === referenceIcon && last.parent === control.parentElement
+      && last.before === control.previousElementSibling) return;
+    alignQueue.push({ control, icon: control.querySelector('.xcm-icon'), target: referenceIcon });
+  }
+
+  function alignPostControls() {
+    if (!alignQueue.length) return;
+    if (shapeEpoch !== alignEpoch) {
+      shapeShifts = new Map();
+      shapeEpoch = alignEpoch;
+    }
+    const jobs = alignQueue.splice(0);
+    const measure = [];
+    const seen = new Set();
+    for (const job of jobs) {
+      job.shape = headerShape(job.control, job.target);
+      if (!shapeShifts.has(job.shape) && !seen.has(job.shape)) {
+        seen.add(job.shape);
+        measure.push(job);
+      }
+    }
+    const boxes = measure.map(job => [job.icon?.getBoundingClientRect(), job.target.getBoundingClientRect()]);
+    measure.forEach((job, index) => {
+      if (shiftToCenter(job.control, ...boxes[index])) shapeShifts.set(job.shape, Number(job.control.dataset.xcmShift) || 0);
+    });
+    for (const { control, target, shape } of jobs) {
+      if (!shapeShifts.has(shape)) continue;
+      const shift = shapeShifts.get(shape);
+      if ((Number(control.dataset.xcmShift) || 0) !== shift) {
+        control.dataset.xcmShift = shift;
+        control.style.translate = shift ? '0 ' + shift + 'px' : '';
+      }
+      alignedAt.set(control, { epoch: alignEpoch, target, parent: control.parentElement, before: control.previousElementSibling });
+    }
   }
 
   function insertPostControl(post, control) {
@@ -4873,6 +4919,7 @@ https://github.com/nitotm/efficient-language-detector-js
         console.warn('[X Plus]', error);
       }
     }
+    alignPostControls();
     if (menuAnchor === launch) position();
     else if (menu && !menuAnchor.isConnected) close();
   }
@@ -4911,6 +4958,8 @@ https://github.com/nitotm/efficient-language-detector-js
     }
   });
   window.addEventListener('resize', () => {
+    alignEpoch++;
+    schedule();
     mountLauncher();
     position();
   });
@@ -4927,7 +4976,14 @@ https://github.com/nitotm/efficient-language-detector-js
     subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label', 'aria-controls', 'data-active', 'data-open', 'data-closed', 'data-ending-style', 'aria-selected', 'aria-expanded', 'aria-pressed', 'hidden', 'aria-hidden'],
   });
-  const themeObserver = new MutationObserver(schedule);
+  const themeObserver = new MutationObserver(() => {
+    alignEpoch++;
+    schedule();
+  });
+  document.fonts?.addEventListener?.('loadingdone', () => {
+    alignEpoch++;
+    schedule();
+  });
   for (const node of [document.body, document.documentElement]) {
     themeObserver.observe(node, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
   }
