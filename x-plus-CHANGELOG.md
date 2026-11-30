@@ -17,6 +17,12 @@ than the installed one, so a revert still ships as a new version.
 Each published version gets the commit message `X Plus <version>: <what changed>`
 and a git tag `x-plus-v<version>`.
 
+## 0.5.1 (2026-11-30)
+
+- Brings back the fallback 0.5.0 removed: when X Plus can't get X's own way of loading a profile's
+  posts or reposts, All again switches X's hidden list to load them, instead of saying it is broken.
+  The merged reader from 0.5.0 stays.
+
 ## 0.5.0 (2026-11-30)
 
 - All no longer works around a missing feed. When X Plus can't get X's own way of loading a profile's
