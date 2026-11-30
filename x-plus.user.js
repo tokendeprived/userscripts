@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.37
+// @version      4.0.38
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -2144,7 +2144,8 @@ https://github.com/nitotm/efficient-language-detector-js
 
         .trigger {
           position: absolute; z-index: 2; display: none; align-items: center; justify-content: center;
-          box-sizing: border-box; width: 30px; height: 30px; padding: 0; border-radius: 50%;
+          box-sizing: border-box; width: max-content; max-width: 30px; height: 30px; padding: 0;
+          gap: 0; overflow: hidden; border-radius: 999px;
           border: 1px solid light-dark(#0f141920, #ffffff2b);
           background: light-dark(#fffffff5, #0c1117eb);
           color: light-dark(#0f1419, #e9f1ff);
@@ -2153,12 +2154,20 @@ https://github.com/nitotm/efficient-language-detector-js
           backdrop-filter: blur(16px) saturate(1.6);
           -webkit-backdrop-filter: blur(16px) saturate(1.6);
           transform: translate(-100%, -100%);
+          transition: max-width 170ms cubic-bezier(.2, .8, .3, 1), padding 170ms cubic-bezier(.2, .8, .3, 1),
+            gap 170ms cubic-bezier(.2, .8, .3, 1), border-color 120ms ease;
           animation: xplus-trigger-in 130ms cubic-bezier(.2, .8, .3, 1) both;
         }
-        .trigger:hover { border-color: light-dark(#126d6359, #73d8c073); }
+        /* Like the edit-media button: a plain symbol until you hover it, then a pill that names the action. */
+        .trigger:is(:hover, :focus-visible) {
+          max-width: 130px; padding: 0 8px; gap: 6px;
+          border-color: light-dark(#126d6359, #73d8c073);
+        }
         .trigger:active { scale: .96; }
         .trigger:focus-visible { outline: 2px solid light-dark(#126d63, #73d8c0); outline-offset: 2px; }
-        .trigger svg { width: 16px; height: 16px; opacity: .82; }
+        .trigger svg { flex: none; width: 16px; height: 16px; opacity: .82; }
+        .trigger .label { flex: none; opacity: 0; white-space: nowrap; transition: opacity 80ms ease; }
+        .trigger:is(:hover, :focus-visible) .label { opacity: 1; transition: opacity 80ms ease 110ms; }
         @keyframes xplus-trigger-in { from { opacity: 0; scale: .92; } }
 
         [hidden] { display: none !important; }
@@ -2224,16 +2233,18 @@ https://github.com/nitotm/efficient-language-detector-js
         .region span { padding-inline: 1px; box-decoration-break: clone; }
 
         @media (prefers-reduced-motion: reduce) {
-          .trigger, .controls { animation: none; }
+          .trigger, .trigger .label, .controls { animation: none; }
+          .trigger, .trigger .label { transition: none; }
           .status[data-busy="true"]::before, .progress i { animation: none; }
         }
       </style>
-      <button class="trigger" type="button" aria-label="Translate this image" title="Translate this image">
+      <button class="trigger" type="button" aria-label="Translate this image">
         <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor"
           stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M1.5 12.3 3.5 3.5l2 8.8M2.3 9.3h2.4"/>
           <path d="M12 2.5v.9M9.3 5.4h5.4M12 5.4c0 2.9-1.6 5.3-3.6 6.5M12 5.4c0 2.9 1.2 5 2.6 5.9"/>
         </svg>
+        <span class="label" aria-hidden="true">Translate</span>
       </button>
       <div class="surface" hidden><div class="regions"></div></div>
       <section class="controls" aria-label="Image translation" hidden>
