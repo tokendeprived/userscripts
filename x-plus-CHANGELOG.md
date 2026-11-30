@@ -17,6 +17,15 @@ than the installed one, so a revert still ships as a new version.
 Each published version gets the commit message `X Plus <version>: <what changed>`
 and a git tag `x-plus-v<version>`.
 
+## 0.4.2 (2026-11-30)
+
+- Extension: the All tab now uses X's own posts, as the userscript does.
+  Before, the extension's settings half tried to load X's code itself, which browsers don't allow
+  extensions to do, so All always fell back to hidden copies of X loaded in frames. That meant slow
+  loading, copied posts whose buttons only opened the post, and posts swapped in place as better copies arrived.
+  Now the half that runs beside X's code looks it up and passes the result on.
+- Userscript: no change in behaviour.
+
 ## 0.4.1 (2026-11-30)
 
 Versions renumbered from 4.0.51 to 0.x to match how young X Plus is. Same code as 4.0.51.
