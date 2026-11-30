@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.49
+// @version      4.0.50
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1069,8 +1069,35 @@ https://github.com/nitotm/efficient-language-detector-js
       // browser lay out the whole page again, about a tenth of a second with All's rows, so a batch of rows
       // finishing together used to freeze the page for seconds.
       const hidden = new Set();
+      // Like X's own list, All lets go of posts far off screen: a row more than six screens away
+      // keeps its height but loses X's post (and its video player), and gets it back once it is
+      // within three screens. Without this All kept every post it loaded alive, so a long scroll
+      // piled up thousands of elements and a video player per video. The wide margins keep short
+      // scrolls back and forth from redrawing anything.
+      const screen = pageWindow.innerHeight || 800;
+      const park = new Map(), wake = new Set();
+      const fullscreen = doc.fullscreenElement;
       for (const [slot, mount] of mounts) {
-        if (slot.isConnected && !mount.ready && !mount.error && !slot.getClientRects().length) hidden.add(slot);
+        if (!slot.isConnected) continue;
+        if (!mount.ready && !mount.error && !slot.getClientRects().length) hidden.add(slot);
+        if (mount.ready && mount.root && !mount.error && !fullscreen?.closest('.xpa-native-mount')) {
+          const box = slot.parentElement.getBoundingClientRect();
+          if (box.height > 0 && (box.bottom < -6 * screen || box.top > 7 * screen)) park.set(slot, box.height);
+        }
+      }
+      for (const slot of doc.querySelectorAll('#xpa-profile [data-xpa-native-parked]')) {
+        if (mounts.has(slot)) continue;
+        const box = slot.parentElement.getBoundingClientRect();
+        if (box.height > 0 && box.bottom > -3 * screen && box.top < 4 * screen) wake.add(slot);
+      }
+      for (const [slot, height] of park) {
+        const row = slot.parentElement;
+        row.style.height = height + 'px';
+        slot.dataset.xpaNativeParked = '1';
+        slot.setAttribute('aria-hidden', 'true');
+        delete slot.dataset.xpaNativeMounting;
+        mounts.get(slot).root.unmount();
+        mounts.delete(slot);
       }
       for (const [slot, mount] of mounts) {
         if (!slot.isConnected) {
@@ -1086,6 +1113,8 @@ https://github.com/nitotm/efficient-language-detector-js
           mount.root?.unmount();
           mount.root = null;
           delete slot.dataset.xpaNativeMounting;
+          delete slot.dataset.xpaNativeParked;
+          slot.parentElement.style.height = '';
           slot.parentElement.classList.add('xpa-native-skip');
         } else if (mount.root && !mount.ready && slot.querySelector('article [role="group"]')) {
           mount.drawnAt ??= Date.now();
@@ -1099,6 +1128,10 @@ https://github.com/nitotm/efficient-language-detector-js
             mount.ready = true;
             slot.parentElement.classList.add('xpa-native-ready');
             slot.removeAttribute('aria-hidden');
+            if (slot.dataset.xpaNativeParked) {
+              delete slot.dataset.xpaNativeParked;
+              slot.parentElement.style.height = '';
+            }
           }
         }
       }
@@ -1135,12 +1168,16 @@ https://github.com/nitotm/efficient-language-detector-js
       // list from starting dozens of X renders together.
       const slots = [...doc.querySelectorAll('#xpa-profile [data-xpa-native-event]')]
         .filter(slot => !mounts.has(slot) && !slot.parentElement.classList.contains('xpa-native-skip')
-          && slot.parentElement.getClientRects().length);
+          && (slot.dataset.xpaNativeParked ? wake.has(slot) : slot.parentElement.getClientRects().length));
       if (!slots.length) return;
       let loading = [...mounts.values()].filter(mount => mount.root !== null && !mount.ready).length;
       const idsByFeed = new Map();
+      let full = false;
       for (const slot of slots) {
-        if (loading >= 12) break;
+        // A post coming back near the screen was drawn before and is quick to draw again: it doesn't
+        // wait behind new rows X is still slow to draw, which would leave a blank space on screen.
+        if (loading >= 12) full = true;
+        if (full && !slot.dataset.xpaNativeParked) continue;
         const name = slot.dataset.xpaNativeFeed;
         const available = runtimes.get(name) ?? runtimes.get('posts') ?? runtimes.get('reposts');
         if (!available || slot.dataset.xpaNativeProfile !== profile) continue;
@@ -3761,7 +3798,7 @@ https://github.com/nitotm/efficient-language-detector-js
       .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
         opacity:0; pointer-events:none; border:0; z-index:-1; }
       .xpa-entries { list-style:none; margin:0; padding:0; width:100%; }
-      /* All keeps every row it loaded, unlike X's list, which drops rows far off screen. Rows off screen
+      /* Rows off screen
          skip layout and paint, so X's row code measuring a post doesn't lay out a hundred others. Each row
          keeps its last drawn height, so the page doesn't shift. Rows still waiting for X keep height 0. */
       .xpa-entries > li { content-visibility:auto; contain-intrinsic-size:auto 500px; }
