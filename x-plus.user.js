@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.33
+// @version      4.0.34
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -2336,6 +2336,19 @@ https://github.com/nitotm/efficient-language-detector-js
       return { top: rect.top + y, left: rect.left + x, right: rect.right + x, bottom: rect.bottom + y };
     }
 
+    // The button steps aside while the page is moving and returns once scrolling settles.
+    let pageScrolling = false;
+    let scrollSettle = 0;
+    function onPageScroll() {
+      pageScrolling = true;
+      clearTimeout(scrollSettle);
+      scrollSettle = setTimeout(() => {
+        pageScrolling = false;
+        schedulePlacement();
+      }, 160);
+      schedulePlacement();
+    }
+
     // The button sits in the bottom-right corner of the image, in page coordinates, so it scrolls with the
     // image instead of being pinned to the window. Images in a fixed container (the photo viewer) do not
     // scroll with the page, so for those the button uses the part of the image that is on screen.
@@ -2351,6 +2364,7 @@ https://github.com/nitotm/efficient-language-detector-js
       measure();
       const corner = local(next === 'document' ? rect : visible);
       trigger.style.display = 'inline-flex';
+      trigger.style.visibility = pageScrolling ? 'hidden' : '';
       trigger.style.top = `${corner.bottom - 10}px`;
       trigger.style.left = `${corner.right - 10}px`;
     }
@@ -2416,7 +2430,7 @@ https://github.com/nitotm/efficient-language-detector-js
       if (event.relatedTarget === hoveredImage) return;
       setHovered(null);
     });
-    addEventListener('scroll', schedulePlacement, true);
+    addEventListener('scroll', onPageScroll, true);
     addEventListener('resize', schedulePlacement);
 
     function fitText() {
