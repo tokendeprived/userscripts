@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.47
+// @version      4.0.48
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1065,11 +1065,18 @@ https://github.com/nitotm/efficient-language-detector-js
     }
 
     function poll() {
+      // Read every row's visibility before changing any row. Reading layout after a change makes the
+      // browser lay out the whole page again, about a tenth of a second with All's rows, so a batch of rows
+      // finishing together used to freeze the page for seconds.
+      const hidden = new Set();
+      for (const [slot, mount] of mounts) {
+        if (slot.isConnected && !mount.ready && !mount.error && !slot.getClientRects().length) hidden.add(slot);
+      }
       for (const [slot, mount] of mounts) {
         if (!slot.isConnected) {
           mount.root?.unmount();
           mounts.delete(slot);
-        } else if (!mount.ready && !mount.error && !slot.getClientRects().length) {
+        } else if (hidden.has(slot)) {
           // Kept aside while a post is open: give it its time once it is shown again.
           mount.until = Math.max(mount.until, Date.now() + 10000);
         } else if (mount.root !== null && (mount.error || Date.now() > mount.until && !mount.ready)) {
@@ -3751,18 +3758,23 @@ https://github.com/nitotm/efficient-language-detector-js
       .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
         opacity:0; pointer-events:none; border:0; z-index:-1; }
       .xpa-entries { list-style:none; margin:0; padding:0; width:100%; }
+      /* All keeps every row it loaded, unlike X's list, which drops rows far off screen. Rows off screen
+         skip layout and paint, so X's row code measuring a post doesn't lay out a hundred others. Each row
+         keeps its last drawn height, so the page doesn't shift. Rows still waiting for X keep height 0. */
+      .xpa-entries > li { content-visibility:auto; contain-intrinsic-size:auto 500px; }
       .xpa-cloned { position:relative; width:100%; }
       .xpa-entries > li:has(> .xpa-native-mount) { position:relative; }
       .xpa-awaiting-native:not(.xpa-native-ready) { height:0; }
       .xpa-awaiting-native.xpa-native-skip { display:none; }
       .xpa-native-status { display:none; padding:16px; justify-content:center; }
-      .xpa-entries:has(.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)) + .xpa-native-status { display:flex; }
+      /* Set by tick(). A :has() over the list here made every row's class change restyle the whole list. */
+      .xpa-entries.xpa-rows-pending + .xpa-native-status { display:flex; }
       .xpa-spinner { width:26px; height:26px; box-sizing:border-box; border-radius:50%;
         border:3px solid rgb(29 155 240 / .2); border-top-color:#1d9bf0; animation:xpa-spin .75s linear infinite; }
       @keyframes xpa-spin { to { transform:rotate(360deg); } }
       .xpa-status > .xpa-spinner { display:none; }
       .xpa-status.xpa-loading > .xpa-spinner { display:block; }
-      .xpa-entries:has(.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)) ~ .xpa-status > .xpa-spinner { display:none; }
+      .xpa-entries.xpa-rows-pending ~ .xpa-status > .xpa-spinner { display:none; }
       .xpa-native-mount[aria-hidden="true"] { position:absolute; inset:0 0 auto; opacity:0; pointer-events:none; }
       .xpa-native-ready { padding:0 !important; border:0 !important; }
       .xpa-native-ready > :not(.xpa-native-mount) { display:none !important; }
@@ -4563,6 +4575,8 @@ https://github.com/nitotm/efficient-language-detector-js
 
     function tick(current) {
       if (view !== current || current.failed) return;
+      const pending = !!current.entries.querySelector('.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)');
+      if (current.entries.classList.contains('xpa-rows-pending') !== pending) current.entries.classList.toggle('xpa-rows-pending', pending);
       restorePosition(current);
       // The footer can stay in view without a scroll once drawn rows catch up.
       if (!Object.values(current.feeds).some(feed => feed.waiting) && shouldLoadMore(current)) loadMore(current);
