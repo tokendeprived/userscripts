@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.45
+// @version      4.0.46
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -821,6 +821,40 @@ https://github.com/nitotm/efficient-language-detector-js
     return bundleLookup;
   }
 
+  // X keeps its reposts request in a file it only loads once the Reposts tab is opened. Without it, All
+  // had to send X's hidden list to Reposts for a moment to see that request. X's route table, in a file
+  // every page loads, names the Reposts route's loader file, and that loader names the file whose
+  // `prefetch` runs the request. The file names are hashes that change with each X release, so they
+  // are read from X's own code. If any step no longer fits, All falls back to the old detour.
+  let repostsPrefetch;
+
+  function findRepostsPrefetch(pageWindow) {
+    repostsPrefetch ??= (async () => {
+      const route = '/$username/_profile/reposts';
+      const imports = text => [...text.matchAll(/import\(`(\.\/[\w-]+\.js)`\)/g)];
+      const read = async url => (await pageWindow.fetch(url, { cache: 'force-cache' })).text();
+      const assets = [...new Set(pageWindow.performance?.getEntriesByType?.('resource')?.map(entry => entry.name) ?? [])]
+        .filter(name => timelineAsset.test(name));
+      for (const asset of assets) {
+        const text = await read(asset);
+        const at = text.indexOf(route);
+        if (at < 0) continue;
+        // The route's component and loader files are imported just before its definition.
+        const files = imports(text.slice(Math.max(0, at - 1500), at)).slice(-3).reverse()
+          .map(match => new URL(match[1], asset).href);
+        for (const file of files) {
+          for (const inner of imports(await read(file)).map(match => new URL(match[1], file).href)) {
+            const module = await import(inner);
+            if (typeof module?.prefetch === 'function') return module;
+          }
+        }
+        return null;
+      }
+      return null;
+    })().catch(() => null);
+    return repostsPrefetch;
+  }
+
   function repostContext(article) {
     // X's newer layout: a repost icon and "<name> reposted" link above the post itself.
     const icon = article?.querySelector(':scope > div svg[data-icon^="icon-repost"]');
@@ -868,11 +902,66 @@ https://github.com/nitotm/efficient-language-detector-js
       return null;
     }
 
+    // Has X run its own reposts request through X's `prefetch` (see findRepostsPrefetch), and keeps the
+    // request X sent, so later pages use it with a cursor. Once per profile; X's data store is the one
+    // the Posts list already uses.
+    let repostsLookup = null;
+    let repostsLookedUp = null;
+
+    function lookUpReposts() {
+      if (queries.has('reposts') || repostsLookup || repostsLookedUp === profile || !profile) return repostsLookup;
+      const environment = queries.get('posts')?.environment ?? [...runtimes.values()][0]?.environment;
+      const handle = profileRoute(pageWindow.location.pathname)?.[1];
+      if (!environment || handle?.toLowerCase() !== profile) return null;
+      const forProfile = profile;
+      repostsLookedUp = profile;
+      repostsLookup = findRepostsPrefetch(pageWindow).then(module => {
+        if (!module || profile !== forProfile) return;
+        let captured = null;
+        const own = Object.prototype.hasOwnProperty.call(environment, 'execute');
+        const execute = environment.execute;
+        environment.execute = function (request) {
+          const node = request?.operation?.request?.node;
+          if (node?.params?.name === 'UserRepostsTimeline' && node.fragment && node.operation) {
+            captured = { node, variables: request.operation.request.variables, environment };
+          }
+          return execute.apply(this, arguments);
+        };
+        let done;
+        try {
+          done = module.prefetch({ screenName: handle }, { environment });
+        } finally {
+          if (own) environment.execute = execute;
+          else delete environment.execute;
+        }
+        Promise.resolve(done).catch(() => {});
+        if (!captured || profile !== forProfile) return;
+        queries.set('reposts', captured);
+        pageWindow.postMessage({ type: 'xplus:inline-query', feed: 'reposts' }, pageWindow.location.origin);
+      }).catch(() => {}).finally(() => { repostsLookup = null; });
+      return repostsLookup;
+    }
+
     function fetchPage(request) {
       const origin = pageWindow.location.origin;
       const reply = status => pageWindow.postMessage({ type: 'xplus:inline-fetch-status', session: request.session,
         profile: request.profile, feed: request.feed, cursor: request.cursor ?? null, status }, origin);
       const query = queries.get(request.feed);
+      const lookup = !query && request.feed === 'reposts' && request.profile === profile && lookUpReposts();
+      if (lookup) {
+        // Answered once the lookup ends: with the page, or with no-query so All takes the old detour.
+        reply('started');
+        lookup.then(() => fetchPage(request));
+        return;
+      }
+      if (!query && request.feed === 'reposts' && repostsLookedUp !== request.profile
+        && (request.waitUntil ??= Date.now() + 4000) > Date.now()) {
+        // The lookup needs X's Posts list, which X Plus may not have read yet: wait for it rather
+        // than send All on the detour through X's Reposts tab.
+        reply('started');
+        pageWindow.setTimeout(() => fetchPage(request), 300);
+        return;
+      }
       if (!query) return reply('no-query');
       const key = request.profile + ':' + request.feed + ':' + (request.cursor ?? '');
       if (fetching.has(key)) return;
@@ -1032,6 +1121,7 @@ https://github.com/nitotm/efficient-language-detector-js
           pageWindow.postMessage({ type: 'xplus:inline-query', feed }, pageWindow.location.origin);
         }
       }
+      if (queries.has('posts') && !queries.has('reposts')) lookUpReposts();
       // All shows rows strictly in order, so draw them in order from the first one not drawn yet,
       // wherever it is on the page (after Back it can be far below the screen). Rows below a
       // loading row are laid out at zero height, so several load at once; a cap keeps a long
@@ -3619,7 +3709,8 @@ https://github.com/nitotm/efficient-language-detector-js
     const names = ['posts', 'reposts'];
     const renderedSources = new WeakMap();
     const rowItems = new WeakMap();
-    let nav, tab, tabRoot, profile, view, dismissed, nativePosts, savedFeed, returningProfile, photoViewer, parked, leaveWatch;
+    let nav, tab, tabRoot, profile, view, dismissed, nativePosts, savedFeed, returningProfile, photoViewer, parked, leaveWatch, leftFor;
+    let pressedInAll = 0;
 
     GM_addStyle(`
       [role="tablist"] .xpa-tab { position:relative; display:flex !important; justify-content:center; align-items:center;
@@ -4292,6 +4383,7 @@ https://github.com/nitotm/efficient-language-detector-js
     }
 
     function feedClick(event, current) {
+      pressedInAll = Date.now();
       if (event.defaultPrevented || event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const card = event.target.closest('li[data-xpa-row]');
       const item = rowItems.get(card);
@@ -4888,7 +4980,17 @@ https://github.com/nitotm/efficient-language-detector-js
         if (current && !nativeTimelineBundle()) discoverTimelineBundle(pageWindow);
         // X changes the address a moment before it draws the next page. Until the profile is actually
         // gone, leave All as it is, so it does not drop back to X's list (or lose its tab) for that moment.
-        if (!current && nav?.isConnected && tab?.isConnected) {
+        // At most a few seconds: if X is slow to draw the next page, All steps aside rather than stay
+        // over it.
+        if (current) leftFor = null;
+        else if (location.href !== leftFor?.href) {
+          leftFor = { href: location.href, at: Date.now() };
+          setTimeout(() => onNavigate?.(), 3050);
+        }
+        // Not when the click came from a row in All: X's own rows there are drawn by X, and X can then
+        // hold its next page until All is closed, as it was before this wait existed.
+        if (!current && nav?.isConnected && tab?.isConnected && Date.now() - leftFor.at < 3000
+          && !(Date.now() - pressedInAll < 5000)) {
           if (view && !savedFeed && /\/status\/\d+/.test(location.pathname)) savePosition(view, false);
           // Check again the moment X takes the profile off, before the next page is painted.
           leaveWatch ??= new MutationObserver(() => {
