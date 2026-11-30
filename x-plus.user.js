@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.48
+// @version      4.0.49
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -3730,23 +3730,26 @@ https://github.com/nitotm/efficient-language-detector-js
         height:4px; border-radius:9999px; transform:translateX(-50%); }
       .xpa-tab[aria-selected="true"]:not(:has([data-tab-underline]))::after { background:#1d9bf0; }
       .xpa-tab[aria-selected="true"] .xpa-tab-label { font-weight:700; }
-      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) [data-tab-underline],
-      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) div:empty {
+      /* selection() marks the tab bar with data-xpa-all while All is selected. These rules used
+         to find that tab bar with :has(), which made styling any change anywhere on X,
+         on every page, 4-5 times slower: inserting a post went from about 7 ms to 40-48 ms. */
+      [role="tablist"][data-xpa-all] [role="tab"]:not(.xpa-tab) [data-tab-underline],
+      [role="tablist"][data-xpa-all] [role="tab"]:not(.xpa-tab) div:empty {
         visibility:hidden !important; opacity:0 !important;
       }
       /* X's own tab stays selected in X's state while All covers it; it is only drawn as unselected.
          Changing its attributes instead would fight React and leave the tab stuck later. */
-      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) {
+      [role="tablist"][data-xpa-all] [role="tab"]:not(.xpa-tab) {
         color:var(--x-fg-secondary, inherit) !important; font-weight:500 !important;
       }
-      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab)
+      [role="tablist"][data-xpa-all] [role="tab"]:not(.xpa-tab)
         [class*="group-not-data-active/tab:translate-x-3"] { translate:.75rem 0 !important; }
-      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab)
+      [role="tablist"][data-xpa-all] [role="tab"]:not(.xpa-tab)
         [class*="group-not-data-active/tab:translate-x-3"]:dir(rtl) { translate:-.75rem 0 !important; }
-      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) span {
+      [role="tablist"][data-xpa-all] [role="tab"]:not(.xpa-tab) span {
         font-weight:500 !important;
       }
-      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) svg {
+      [role="tablist"][data-xpa-all] [role="tab"]:not(.xpa-tab) svg {
         opacity:0 !important;
       }
       .xpa-native-hidden { display:none !important; }
@@ -4043,10 +4046,23 @@ https://github.com/nitotm/efficient-language-detector-js
       }
     }
 
+    // The tab bar marked as showing All. Kept here so the mark comes off even after X drops the tab.
+    let markedList = null;
+    function markList(list) {
+      if (markedList === list) return;
+      markedList?.removeAttribute('data-xpa-all');
+      markedList = list;
+      list?.setAttribute('data-xpa-all', '');
+    }
+
     function selection(active) {
-      if (!nav || !tab) return;
+      if (!nav || !tab) {
+        markList(null);
+        return;
+      }
       const value = String(active);
       if (tab.getAttribute('aria-selected') !== value) tab.setAttribute('aria-selected', value);
+      markList(active && tab.isConnected ? tab.closest('[role="tablist"]') : null);
       if (active) tab.setAttribute('data-active', '');
       else tab.removeAttribute('data-active');
     }
@@ -5028,6 +5044,7 @@ https://github.com/nitotm/efficient-language-detector-js
           if (current && parked?.key !== current.key) dropParked();
           tabRoot?.remove();
           nav = tab = tabRoot = null;
+          markList(null);
           dismissed = null;
         }
         profile = current;
