@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      0.4.1
+// @version      0.4.2
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -810,15 +810,39 @@ https://github.com/nitotm/efficient-language-detector-js
 
   function discoverTimelineBundle(pageWindow) {
     if (foundTimelineBundle) return Promise.resolve(foundTimelineBundle);
-    bundleLookup ??= (async () => {
+    bundleLookup ??= (typeof xplusExtensionBuild !== 'undefined' ? askPageForBundle(pageWindow) : (async () => {
       const deadline = Date.now() + 2500;
       for (const url of timelineBundleCandidates(pageWindow)) {
         if (Date.now() > deadline) break;
         if (await probeTimelineBundle(url)) return (foundTimelineBundle = url);
       }
       return null;
-    })().catch(() => null).finally(() => { if (!foundTimelineBundle) bundleLookup = null; });
+    })()).catch(() => null).finally(() => { if (!foundTimelineBundle) bundleLookup = null; });
     return bundleLookup;
+  }
+
+  // In the extension, this half runs in the content script's isolated world, where the browser doesn't
+  // let an extension load X's code: the import above fails there. The reader half runs beside X's own
+  // code (profile-reader.js, injected into the page), draws All's rows, and has to know the chunk
+  // anyway, so it looks it up and passes the name back. Before this the extension never got X's rows:
+  // All always fell back to hidden copies of X loaded in frames, with copied posts whose buttons did nothing.
+  function askPageForBundle(pageWindow) {
+    const origin = pageWindow.location.origin;
+    return new Promise(resolve => {
+      let timer;
+      const finish = url => {
+        pageWindow.removeEventListener('message', answer);
+        clearTimeout(timer);
+        resolve(typeof url === 'string' && timelineAsset.test(url) ? (foundTimelineBundle = url) : null);
+      };
+      const answer = event => {
+        if (event.origin === origin && event.data?.type === 'xplus:timeline-bundle') finish(event.data.url);
+      };
+      // The page side tries each chunk for up to 2.5 seconds, and one slow import can run past that.
+      timer = setTimeout(() => finish(null), 6000);
+      pageWindow.addEventListener('message', answer);
+      pageWindow.postMessage({ type: 'xplus:find-timeline-bundle' }, origin);
+    });
   }
 
   // X keeps its reposts request in a file it only loads once the Reposts tab is opened. Without it, All
@@ -999,6 +1023,14 @@ https://github.com/nitotm/efficient-language-detector-js
         || !/^[a-z0-9_]{1,15}$/.test(request.profile ?? '') || !['posts', 'reposts'].includes(request.feed)
         || (request.cursor != null && typeof request.cursor !== 'string')) return;
       fetchPage(request);
+    });
+
+    // The extension's isolated half asks which chunk is X's (see askPageForBundle).
+    pageWindow.addEventListener('message', event => {
+      if (event.source !== pageWindow || event.origin !== pageWindow.location.origin
+        || event.data?.type !== 'xplus:find-timeline-bundle') return;
+      discoverTimelineBundle(pageWindow).then(url => pageWindow.postMessage({ type: 'xplus:timeline-bundle', url: url ?? null },
+        pageWindow.location.origin));
     });
 
     function findRuntime(profile, feed) {
@@ -4849,7 +4881,6 @@ https://github.com/nitotm/efficient-language-detector-js
       const feeds = Object.values(current.feeds);
       const ready = feeds.every(feed => feed.ready);
       const done = feeds.every(feed => feed.done);
-      const waiting = feeds.some(feed => feed.waiting);
       if (ready || current.restoredBoundary !== undefined) {
         // Withhold the boundary timestamp too, since another event may tie it on the next page.
         const frontier = Math.max(...feeds.filter(feed => !feed.done).map(feed => feed.oldest));
