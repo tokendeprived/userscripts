@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.38
+// @version      4.0.39
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -2143,8 +2143,8 @@ https://github.com/nitotm/efficient-language-detector-js
         button { cursor: pointer; }
 
         .trigger {
-          position: absolute; z-index: 2; display: none; align-items: center; justify-content: center;
-          box-sizing: border-box; width: max-content; max-width: 30px; height: 30px; padding: 0;
+          position: absolute; z-index: 2; display: none; align-items: center; justify-content: flex-start;
+          box-sizing: border-box; width: max-content; max-width: 30px; height: 30px; padding: 0 0 0 6px;
           gap: 0; overflow: hidden; border-radius: 999px;
           border: 1px solid light-dark(#0f141920, #ffffff2b);
           background: light-dark(#fffffff5, #0c1117eb);
@@ -2158,9 +2158,12 @@ https://github.com/nitotm/efficient-language-detector-js
             gap 170ms cubic-bezier(.2, .8, .3, 1), border-color 120ms ease;
           animation: xplus-trigger-in 130ms cubic-bezier(.2, .8, .3, 1) both;
         }
-        /* Like the edit-media button: a plain symbol until you hover it, then a pill that names the action. */
+        /* Like the edit-media button: a plain symbol until you hover it, then a pill that names the action.
+           Content is start-aligned with a 6px inset (1px border + 6px + 16px glyph + 6px + 1px = 30px):
+           centring it would push the glyph out of the clipped circle, because the hidden label still
+           takes up room. */
         .trigger:is(:hover, :focus-visible) {
-          max-width: 130px; padding: 0 8px; gap: 6px;
+          max-width: 130px; padding: 0 10px 0 6px; gap: 6px;
           border-color: light-dark(#126d6359, #73d8c073);
         }
         .trigger:active { scale: .96; }
@@ -2275,6 +2278,7 @@ https://github.com/nitotm/efficient-language-detector-js
     const regions = shadow.querySelector('.regions');
     let hoveredImage = null;
     let selectedImage = null;
+    let enabled = true;
     let selectedUrl = null;
     let imageBlob = null;
     let readRegions = null;
@@ -2415,6 +2419,27 @@ https://github.com/nitotm/efficient-language-detector-js
     // The button sits in the bottom-right corner of the image, in page coordinates, so it scrolls with the
     // image instead of being pinned to the window. Images in a fixed container (the photo viewer) do not
     // scroll with the page, so for those the button uses the part of the image that is on screen.
+    // X puts its own Edit image (Grok) button in the bottom-right corner of photos. Matched by its link,
+    // not its label, so it works in every language. Ours sits just left of it instead of covering it.
+    // The offset is remembered per image because X hides its button while the pointer is on ours.
+    const cornerOffsets = new WeakMap();
+    function cornerOffset(image, rect) {
+      let scope = image.parentElement;
+      for (let depth = 0; scope && depth < 6; depth++, scope = scope.parentElement) {
+        for (const edit of scope.querySelectorAll('a[href*="action=img_edit"]')) {
+          const box = edit.getBoundingClientRect();
+          if (box.width && box.left >= rect.left && box.right <= rect.right + 1
+            && box.top >= rect.top && box.bottom <= rect.bottom + 1) {
+            const offset = { right: rect.right - box.left + 6, bottom: rect.bottom - box.bottom + (box.height - 30) / 2 };
+            cornerOffsets.set(image, offset);
+            return offset;
+          }
+        }
+        if (scope.matches(POST)) break;
+      }
+      return cornerOffsets.get(image) || { right: 10, bottom: 10 };
+    }
+
     function positionButton() {
       const rect = hoveredImage && hoveredImage !== selectedImage && imageRect(hoveredImage);
       const visible = rect && visibleBox(rect);
@@ -2428,8 +2453,9 @@ https://github.com/nitotm/efficient-language-detector-js
       const corner = local(next === 'document' ? rect : visible);
       trigger.style.display = 'inline-flex';
       trigger.style.visibility = pageScrolling ? 'hidden' : '';
-      trigger.style.top = `${corner.bottom - 10}px`;
-      trigger.style.left = `${corner.right - 10}px`;
+      const offset = cornerOffset(hoveredImage, rect);
+      trigger.style.top = `${corner.bottom - offset.bottom}px`;
+      trigger.style.left = `${corner.right - offset.right}px`;
     }
 
     let placementFrame = 0;
@@ -2448,6 +2474,7 @@ https://github.com/nitotm/efficient-language-detector-js
       PerformanceObserver.supportedEntryTypes?.includes('layout-shift')
       ? new PerformanceObserver(schedulePlacement) : null;
 
+    const cornerWatch = new MutationObserver(schedulePlacement);
     function setHovered(image) {
       if (hoveredImage === image) return;
       if (hoveredImage && hoveredImage !== selectedImage) hoveredImage.removeEventListener('load', schedulePlacement);
@@ -2455,6 +2482,11 @@ https://github.com/nitotm/efficient-language-detector-js
       if (image && image !== selectedImage) image.addEventListener('load', schedulePlacement);
       applyTheme();
       schedulePlacement();
+      // X mounts its Edit image button once the pointer moves over the photo, after the hover starts.
+      // Watch the hovered post so ours moves aside as soon as it appears.
+      cornerWatch.disconnect();
+      const post = image?.closest(POST + ', [role="dialog"]');
+      if (post) cornerWatch.observe(post, { childList: true, subtree: true });
     }
 
     function imageUrl(image) {
@@ -2478,7 +2510,7 @@ https://github.com/nitotm/efficient-language-detector-js
     }
 
     document.addEventListener('pointerover', event => {
-      if (event.target === host) return;
+      if (!enabled || event.target === host) return;
       const image = event.target instanceof HTMLImageElement ? event.target : null;
       setHovered(imageUrl(image) && (image.closest(POST + ', [role="dialog"]') ||
         /\/status\/\d+\/photo\/\d+/.test(location.pathname)) ? image : null);
@@ -2741,9 +2773,18 @@ https://github.com/nitotm/efficient-language-detector-js
       close();
     }, true);
 
-    return { refresh: () => {
-      if (selectedImage || hoveredImage) schedulePlacement();
-    } };
+    return {
+      refresh: () => {
+        if (enabled && (selectedImage || hoveredImage)) schedulePlacement();
+      },
+      setEnabled: on => {
+        enabled = !!on;
+        host.style.display = enabled ? '' : 'none';
+        if (enabled) return;
+        close();
+        setHovered(null);
+      },
+    };
   }
 
   function manager(anchor, listScrollTop = 0) {
@@ -2787,6 +2828,20 @@ https://github.com/nitotm/efficient-language-detector-js
     };
     flags.append(flagsInput, document.createTextNode('Fix flags, emoji and missing symbols'));
     panel.append(flags);
+
+    if (imageTranslator) {
+      const translate = make('label');
+      const translateInput = make('input');
+      translateInput.type = 'checkbox';
+      translateInput.checked = settings.imageTranslate !== false;
+      translateInput.onchange = () => {
+        settings.imageTranslate = translateInput.checked;
+        GM_setValue(KEY, settings);
+        imageTranslator.setEnabled(translateInput.checked);
+      };
+      translate.append(translateInput, document.createTextNode('Translate button on images'));
+      panel.append(translate);
+    }
 
     const suggestions = make('label');
     const suggestionsInput = make('input');
@@ -5008,6 +5063,7 @@ https://github.com/nitotm/efficient-language-detector-js
   const imageTranslator = imageEngine && typeof GM_xmlhttpRequest === 'function' && typeof IntersectionObserver === 'function'
     && typeof ResizeObserver === 'function' && typeof Worker === 'function'
     && typeof OffscreenCanvas === 'function' && typeof createImageBitmap === 'function' ? installImageTranslator(imageEngine) : null;
+  imageTranslator?.setEnabled(settings.imageTranslate !== false);
   fixFlags();
   setInterval(schedule, 1800);
   schedule();
