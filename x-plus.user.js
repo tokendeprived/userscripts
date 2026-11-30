@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.36
+// @version      4.0.37
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -2143,8 +2143,8 @@ https://github.com/nitotm/efficient-language-detector-js
         button { cursor: pointer; }
 
         .trigger {
-          position: absolute; z-index: 2; display: none; align-items: center; gap: 6px;
-          box-sizing: border-box; padding: 7px 13px 7px 10px; border-radius: 999px;
+          position: absolute; z-index: 2; display: none; align-items: center; justify-content: center;
+          box-sizing: border-box; width: 30px; height: 30px; padding: 0; border-radius: 50%;
           border: 1px solid light-dark(#0f141920, #ffffff2b);
           background: light-dark(#fffffff5, #0c1117eb);
           color: light-dark(#0f1419, #e9f1ff);
@@ -2158,7 +2158,7 @@ https://github.com/nitotm/efficient-language-detector-js
         .trigger:hover { border-color: light-dark(#126d6359, #73d8c073); }
         .trigger:active { scale: .96; }
         .trigger:focus-visible { outline: 2px solid light-dark(#126d63, #73d8c0); outline-offset: 2px; }
-        .trigger svg { flex: none; opacity: .72; }
+        .trigger svg { width: 16px; height: 16px; opacity: .82; }
         @keyframes xplus-trigger-in { from { opacity: 0; scale: .92; } }
 
         [hidden] { display: none !important; }
@@ -2228,13 +2228,12 @@ https://github.com/nitotm/efficient-language-detector-js
           .status[data-busy="true"]::before, .progress i { animation: none; }
         }
       </style>
-      <button class="trigger" type="button">
-        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor"
-          stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M1.6 4.1h6.2M4.7 2.3v1.8c0 3.1-1.4 5.5-3.2 6.7M3 6c.7 1.8 2.1 3.2 3.6 3.9"/>
-          <path d="m9.3 13.2 2.4-6.1 2.4 6.1M10.1 11.3h3.2"/>
+      <button class="trigger" type="button" aria-label="Translate this image" title="Translate this image">
+        <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor"
+          stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M1.5 12.3 3.5 3.5l2 8.8M2.3 9.3h2.4"/>
+          <path d="M12 2.5v.9M9.3 5.4h5.4M12 5.4c0 2.9-1.6 5.3-3.6 6.5M12 5.4c0 2.9 1.2 5 2.6 5.9"/>
         </svg>
-        <span>Translate</span>
       </button>
       <div class="surface" hidden><div class="regions"></div></div>
       <section class="controls" aria-label="Image translation" hidden>
