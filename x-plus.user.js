@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.42
+// @version      4.0.43
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -5081,12 +5081,13 @@ https://github.com/nitotm/efficient-language-detector-js
     themeObserver.observe(node, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
   }
 
-  let emojiFont;
+  let emojiFont, emojiAliases = [];
 
   function fixFlags() {
     document.getElementById('xcm-flags')?.remove();
     if (settings.flags === false) {
       if (emojiFont) document.fonts.delete(emojiFont);
+      for (const face of emojiAliases) document.fonts.delete(face);
       return;
     }
     if (EMOJI_FONT_DATA && typeof FontFace === 'function' && document.fonts) {
@@ -5107,8 +5108,21 @@ https://github.com/nitotm/efficient-language-detector-js
           ].join(', '),
         });
         emojiFont.loaded.catch(error => console.warn('[X Plus] emoji font', error));
+        // X's new UI draws emoji as text in TwitterChirp, so Windows shows flags as letters. Adding the emoji
+        // font as another unicode-range piece of that family fixes every name, bio and post without overriding
+        // any element's font. One face per weight X uses, because faces with different weights don't combine.
+        for (const family of ['TwitterChirp', 'Chirp']) {
+          for (const weight of ['400', '500', '700', '800', '900']) {
+            const face = new FontFace(family, bytes, {
+              weight, display: 'swap', unicodeRange: 'U+1F1E6-1F1FF, U+1F3F4, U+E0020-E007F',
+            });
+            face.loaded.catch(() => {});
+            emojiAliases.push(face);
+          }
+        }
       }
       document.fonts.add(emojiFont);
+      for (const face of emojiAliases) document.fonts.add(face);
     }
     const text = ':is([data-testid="tweetText"], [data-testid="User-Name"], [data-testid="UserName"], '
       + '[data-testid="UserDescription"], [data-testid="UserCell"], article [lang][dir], [data-testid="tweet"] [lang][dir])';
