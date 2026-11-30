@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.40
+// @version      4.0.41
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -3013,6 +3013,7 @@ https://github.com/nitotm/efficient-language-detector-js
   }
 
   function hideLauncher() {
+    dockDirty = true;
     if (menuAnchor === launch) close();
     if (exitingMenu?.classList.contains('xcm-dock-menu')) exitingMenu.remove();
     launch.hidden = true;
@@ -3040,11 +3041,33 @@ https://github.com/nitotm/efficient-language-detector-js
     if (dockWindow.style.getPropertyValue(property) !== value) dockWindow.style.setProperty(property, value);
   }
 
+  // Measuring the dock forces a full page layout, so only do it when the dock or the window changed.
+  let watchedDock, dockDirty = true, dockKey = '';
+  const dockWatch = new MutationObserver(records => {
+    if (records.some(record => !dockMount.contains(record.target))) dockDirty = true;
+  });
+
   function mountXdsLauncher() {
     const dock = document.querySelector('[data-slot="xds-dock"]');
     const grok = [...(dock?.querySelectorAll(':scope > [data-slot="xds-dock-window"]') ?? [])].find(item =>
       /grok/i.test(item.querySelector('[data-slot="xds-dock-launcher"]')?.getAttribute('aria-label') ?? ''));
-    if (!dock || !grok) return false;
+    if (!dock || !grok) {
+      dockWatch.disconnect();
+      watchedDock = null;
+      return false;
+    }
+    if (watchedDock !== dock) {
+      dockWatch.disconnect();
+      dockWatch.observe(dock, { subtree: true, childList: true, attributes: true, characterData: true });
+      watchedDock = dock;
+      dockDirty = true;
+    }
+    const key = alignEpoch + ' ' + innerWidth + ' ' + innerHeight + ' ' + !!menu;
+    const placed = dockWindow.hidden || (dockMount.parentElement === dock && dockMount.nextElementSibling === grok
+      && launch.parentElement === dockWindow);
+    if (!dockDirty && key === dockKey && placed) return true;
+    dockDirty = false;
+    dockKey = key;
 
     const bounds = dock.getBoundingClientRect();
     const expanded = dock.querySelector(':scope > [data-slot="xds-dock-window"]:is([data-open], [data-ending-style])');
@@ -4912,7 +4935,17 @@ https://github.com/nitotm/efficient-language-detector-js
     } catch (error) {
       console.warn('[X Plus] profile All tab', error);
     }
+    // Only posts X changed (or that are new) need another pass; a full pass follows settings, theme and size changes.
+    const full = fullScan;
+    const changed = changedPosts;
+    const changedAbove = changedOutside;
+    fullScan = false;
+    changedPosts = new Set();
+    changedOutside = new Set();
     for (const post of posts()) {
+      if (!full && seenPosts.has(post) && !changed.has(post)
+        && ![...changedAbove].some(node => node.contains(post))) continue;
+      seenPosts.add(post);
       try {
         process(post);
       } catch (error) {
@@ -4924,7 +4957,31 @@ https://github.com/nitotm/efficient-language-detector-js
     else if (menu && !menuAnchor.isConnected) close();
   }
 
+  let fullScan = true;
+  let changedPosts = new Set();
+  let changedOutside = new Set();
+  const seenPosts = new WeakSet();
+
+  function outermostPost(element) {
+    let post = element.closest(POST);
+    for (let outer = post?.parentElement?.closest(POST); outer; outer = outer.parentElement?.closest(POST)) post = outer;
+    return post || element.closest('[data-testid="cellInnerDiv"]');
+  }
+
+  function noteChange(element, type) {
+    const post = outermostPost(element);
+    if (post) changedPosts.add(post);
+    // Rows added or removed around a post leave it alone (new posts are unseen and get a pass anyway),
+    // but an attribute on an ancestor can change how its posts read.
+    else if (type === 'attributes') changedOutside.add(element);
+    if (!pending) {
+      pending = true;
+      requestAnimationFrame(scan);
+    }
+  }
+
   function schedule() {
+    fullScan = true;
     if (pending) return;
     pending = true;
     requestAnimationFrame(scan);
@@ -4964,14 +5021,17 @@ https://github.com/nitotm/efficient-language-detector-js
     position();
   });
   document.addEventListener('transitionend', event => {
-    if (event.propertyName === 'width' && event.target.matches?.('[data-slot="xds-dock-window"]')) schedule();
+    if (event.propertyName === 'width' && event.target.matches?.('[data-slot="xds-dock-window"]')) {
+      dockDirty = true;
+      schedule();
+    }
   });
   window.addEventListener('scroll', position, { passive: true });
   new MutationObserver(records => {
-    if (records.some(record => {
+    for (const record of records) {
       const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
-      return !element?.closest('.xcm-menu, .xcm-trigger, .xcm-dock-window, .xcm-thumbs, .xpa-tab, .xpa-status');
-    })) schedule();
+      if (element && !element.closest('.xcm-menu, .xcm-trigger, .xcm-dock-window, .xcm-thumbs, .xpa-tab, .xpa-status')) noteChange(element, record.type);
+    }
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
     attributeFilter: ['src', 'srcset', 'href', 'data-testid', 'aria-label', 'aria-controls', 'data-active', 'data-open', 'data-closed', 'data-ending-style', 'aria-selected', 'aria-expanded', 'aria-pressed', 'hidden', 'aria-hidden'],
