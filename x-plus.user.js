@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      0.5.0
+// @version      0.5.1
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -3548,7 +3548,8 @@ https://github.com/nitotm/efficient-language-detector-js
       }
       .xpa-native-hidden { display:none !important; }
       .xpa-inline-loader { position:fixed !important; left:0 !important; right:auto !important; bottom:auto !important;
-        top:0 !important; width:min(100vw,600px) !important; height:auto !important; max-height:100dvh !important;
+        top:var(--xpa-loader-top, 0px) !important; width:min(100vw,600px) !important; height:auto !important;
+        max-height:calc(100dvh - var(--xpa-loader-top, 0px)) !important;
         overflow:clip !important; contain:paint; overflow-anchor:none; opacity:0 !important;
         pointer-events:none !important; z-index:-1 !important; }
       .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
@@ -3938,6 +3939,7 @@ https://github.com/nitotm/efficient-language-detector-js
     function unmaskInlineTimeline(current) {
       if (!current.inline) return;
       current.timeline.classList.remove('xpa-inline-loader');
+      current.timeline.style.removeProperty('--xpa-loader-top');
       if (current.nativeAriaHidden === null) current.timeline.removeAttribute('aria-hidden');
       else current.timeline.setAttribute('aria-hidden', current.nativeAriaHidden);
       current.timeline.inert = current.nativeInert;
@@ -3961,7 +3963,7 @@ https://github.com/nitotm/efficient-language-detector-js
       return subtab === 'reposts' ? 'reposts' : subtab ? null : 'posts';
     }
 
-    function advanceNativeList(top, height, viewport, waiting) {
+    function advanceNativeList(top, height, viewport, waiting, resweep) {
       const bottom = Math.max(0, height - viewport);
       if (bottom <= 4 || viewport <= 0) return top;
       // Waiting for a page: show X the list end at once. Sweeping a long list row by row took
@@ -3969,12 +3971,40 @@ https://github.com/nitotm/efficient-language-detector-js
       if (waiting) return bottom;
       // Leave an overlap so the virtualizer mounts the rows between pagination points.
       if (top < bottom - 4) return Math.min(bottom, top + Math.max(1, Math.floor(viewport / 2)));
+      if (resweep) return 0;
       return top;
     }
 
     function missingNativeRow(current, name) {
       return current.visible.some(([key, item]) => item.feed === name
         && current.cards.get(key)?.matches('.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)'));
+    }
+
+    function placeInlineTimeline(timeline, offset) {
+      // The list row at `offset` sits at the top of the screen; X's window-based virtualizer then
+      // renders that part, and fetches the next page once the list end reaches the screen bottom.
+      const top = Math.round(-offset) + 'px';
+      if (timeline.style.getPropertyValue('--xpa-loader-top') === top) return;
+      timeline.style.setProperty('--xpa-loader-top', top);
+      pageWindow.dispatchEvent(new pageWindow.Event('scroll'));
+    }
+
+    function scrollInlineTimeline(current, name, timeline, waiting) {
+      const feed = current.feeds[name];
+      const height = Math.max(timeline.scrollHeight, timeline.getBoundingClientRect().height);
+      const viewport = innerHeight;
+      if (feed.inlineSweep?.timeline !== timeline) {
+        feed.inlineSweep = { timeline, height: null };
+        feed.inlineOffset = 0;
+      }
+      const top = feed.inlineOffset ?? 0;
+      const resweep = !waiting && top >= height - viewport - 4 && feed.inlineSweep.height !== height
+        && missingNativeRow(current, name) && height - viewport > 4 && viewport > 0;
+      if (resweep) feed.inlineSweep.height = height;
+      const next = advanceNativeList(top, height, viewport, waiting, resweep);
+      feed.inlineOffset = next;
+      placeInlineTimeline(timeline, next);
+      return next !== top;
     }
 
     function tickInline(current) {
@@ -4000,25 +4030,14 @@ https://github.com/nitotm/efficient-language-detector-js
         onNavigate?.();
       }
       pageWindow.postMessage({ type: 'xplus:read-inline', profile: current.key, session: current.inline }, location.origin);
-      // Page 1 of the feed X's own list shows is read from X's data; X Plus fetches every other page itself,
-      // with X's own query for that feed. Without the query All can't go on, and it says so (see broken)
-      // instead of making X's hidden list load the pages some other way.
+      // Pages come from X's own data layer once X Plus has seen that feed's list; only a feed whose
+      // list X hasn't shown yet in this tab falls back to showing X its list.
       for (const [kind, feed] of needs) {
-        if (feed.retryAt > Date.now() || (!feed.ready && kind === name)) continue;
-        if (feed.noQuery) {
-          // The query for posts comes from X's Posts list, and X's list is moved back to Posts below.
-          if (kind === 'posts' && name !== 'posts') feed.noQuery = Date.now();
-          // The page side answers "no query" while it still looks for one, so allow it a few seconds.
-          else if (Date.now() - feed.noQuery > 6000) {
-            broken(current, kind);
-            return;
-          }
-          continue;
-        }
+        if (feed.noQuery || (!feed.ready && kind === name) || feed.retryAt > Date.now()) continue;
         const cursor = feed.ready ? feed.bottom : null;
         if (feed.requested === (cursor ?? '')) {
-          // X Plus's page side never answered, so it isn't running on this page.
-          if (!feed.acked && Date.now() - feed.requestedAt > 1500) feed.noQuery = Date.now();
+          // No answer from X Plus's page side: use the fallback for this feed.
+          if (!feed.acked && Date.now() - feed.requestedAt > 1500) feed.noQuery = true;
           continue;
         }
         feed.requested = cursor ?? '';
@@ -4027,6 +4046,10 @@ https://github.com/nitotm/efficient-language-detector-js
         pageWindow.postMessage({ type: 'xplus:inline-fetch', session: current.inline, profile: current.key, feed: kind, cursor },
           location.origin);
       }
+      const fallback = needs.filter(([, feed]) => feed.noQuery);
+      const pendingRows = fallback.length ? Object.entries(current.feeds)
+        .filter(([kind, feed]) => feed.sweptThrough !== feed.oldest && missingNativeRow(current, kind)) : [];
+      const target = fallback.find(([kind]) => kind === name) ?? fallback[0] ?? pendingRows.find(([kind]) => kind === name) ?? pendingRows[0];
       // X finishes route changes in the order they load, not the order they were made, so two quick
       // switches can leave its tab on one feed and its list on the other. Wait for X to settle on a
       // feed before moving it again, and correct it if it settled wrong.
@@ -4043,10 +4066,21 @@ https://github.com/nitotm/efficient-language-detector-js
         if ((current.resyncs ?? 0) < 3) return;
       }
       current.unsettledSince = null;
-      // All was opened from another of X's tabs: put X's list back on Posts, which is where page 1 of
-      // posts and X's query for the rest come from. Left elsewhere, closing All or pressing Posts would
-      // show the other tab's list until X caught up, and the address would point at it.
-      if (name !== 'posts') showNativeFeed(current, native, 'posts');
+      if (!target) {
+        // Nothing more is needed from X's own list, so put X back on Posts. Left on Reposts, X would keep
+        // its Reposts list and tab: closing All or pressing Posts would show reposts until X caught up,
+        // and the address would point at Reposts.
+        if (name !== 'posts') showNativeFeed(current, native, 'posts');
+        return;
+      }
+      const [next, feed] = target;
+      if (next === name) {
+        if (feed.ready && !scrollInlineTimeline(current, name, native.timeline, feed.waiting) && !feed.waiting) {
+          feed.sweptThrough = feed.oldest;
+        }
+        return;
+      }
+      showNativeFeed(current, native, next);
     }
 
     // Which feed X's own tabs show as open: 'posts', 'reposts', or 'other'. Null when it can't tell.
@@ -4269,21 +4303,6 @@ https://github.com/nitotm/efficient-language-detector-js
       render(current);
     }
 
-    // All can't get X's query for a feed, usually because X changed something X Plus relies on. It stops
-    // and says so: making X's hidden list load the pages instead used to move the page around unexpectedly.
-    function broken(current, kind) {
-      if (view !== current || current.failed) return;
-      const feed = current.feeds[kind];
-      feed.waiting = false;
-      feed.error = 'no query';
-      current.failed = true;
-      current.broken = kind;
-      console.warn('[X Plus] All tab is broken: no way to load', kind, Object.fromEntries(
-        Object.entries(current.feeds).map(([k, f]) => [k, { ready: f.ready, done: f.done, acked: f.acked, noQuery: !!f.noQuery }])
-      ));
-      render(current);
-    }
-
     function consumePage(current, feedName, page) {
       const feed = current.feeds[feedName];
       if (!feed || !Array.isArray(page.entries)) return;
@@ -4404,7 +4423,7 @@ https://github.com/nitotm/efficient-language-detector-js
             const scrolling = win?.document?.scrollingElement;
             if (scrolling) {
               const vh = win.innerHeight || 800;
-              const nextY = advanceNativeList(win.scrollY, scrolling.scrollHeight, vh, true);
+              const nextY = advanceNativeList(win.scrollY, scrolling.scrollHeight, vh, true, false);
               if (nextY !== win.scrollY) win.scrollTo(0, nextY);
               feed.harvestY = Math.max(feed.harvestY, nextY);
             }
@@ -4424,7 +4443,7 @@ https://github.com/nitotm/efficient-language-detector-js
               if (scrolling) {
                 if (win.scrollY < maxSafe - 4) {
                   const base = win.scrollY > feed.harvestY + vh ? feed.harvestY : win.scrollY;
-                  const nextY = advanceNativeList(base, scrolling.scrollHeight, vh, false);
+                  const nextY = advanceNativeList(base, scrolling.scrollHeight, vh, false, false);
                   win.scrollTo(0, nextY);
                   feed.harvestY = Math.max(feed.harvestY, nextY);
                 } else if (feed.resweptAtHeight !== scrolling.scrollHeight) {
@@ -4675,9 +4694,7 @@ https://github.com/nitotm/efficient-language-detector-js
           .map(([k, f]) => k + ': ' + (f.failDetail || f.diag || f.error || 'timeout'))
           .join(', ')
         : '';
-      const label = current.broken
-        ? 'All is broken: X Plus can’t load this profile’s ' + current.broken + '. X probably changed something, so X Plus needs an update. X’s own tabs still work.'
-        : current.failed
+      const label = current.failed
         ? 'Couldn’t load both timelines in order' + (failInfo ? ' (' + failInfo + ').' : '.')
         : done && !current.rows.size ? 'No posts or reposts to show.'
         : '';
@@ -4709,12 +4726,12 @@ https://github.com/nitotm/efficient-language-detector-js
       if (current.inline) {
         const fromPage = event.source === window || event.source === pageWindow;
         if (fromPage && page.type === 'xplus:inline-query') {
-          current.feeds[page.feed].noQuery = null;
+          current.feeds[page.feed].noQuery = false;
           current.feeds[page.feed].requested = undefined;
         } else if (fromPage && page.type === 'xplus:inline-fetch-status' && page.session === current.inline
           && page.profile === current.key) {
           const feed = current.feeds[page.feed];
-          if (page.status === 'no-query') feed.noQuery ||= Date.now();
+          if (page.status === 'no-query') feed.noQuery = true;
           if (page.status === 'started') feed.acked = true;
           if (page.status === 'error') feed.retryAt = Date.now() + 3000;
           if ((page.status === 'no-query' || page.status === 'error') && feed.requested === (page.cursor ?? '')) {
