@@ -1,0 +1,49 @@
+# X Plus changelog
+
+## How versions work
+
+The version is set in one place: the `// @version` line of `userscript/x-plus.user.js`.
+`node build.mjs` copies it into the Chrome and Firefox manifests, `package.json` and `package-lock.json`.
+
+X Plus is still in early development, so it is on **0.x**:
+
+- **0.MINOR.0** (0.4.x → 0.5.0): new features, or a visible change to an existing one.
+- **0.x.PATCH** (0.4.1 → 0.4.2): bug fixes and speedups, with no visible change in what X Plus does.
+- **1.0.0**: once X Plus is stable, meaning it goes a while without breaking X or needing reverts.
+  After that it follows normal semver: MAJOR for redesigns or removed features, MINOR for features, PATCH for fixes.
+
+A version only ever goes up. Tampermonkey ignores an update whose version isn't higher
+than the installed one, so a revert still ships as a new version.
+Each published version gets the commit message `X Plus <version>: <what changed>`
+and a git tag `x-plus-v<version>`.
+
+## 0.4.1 (2026-11-30)
+
+Versions renumbered from 4.0.51 to 0.x to match how young X Plus is. Same code as 4.0.51.
+Because the number went down, existing Tampermonkey installs have to reinstall once by hand.
+
+## 0.4.0: speed (was 4.0.40–4.0.51, 2026-11-30)
+
+- Stopped freezing X on every page load (fonts decoded in idle time).
+- Stopped slowing down X everywhere (All tab CSS no longer uses `:has` on the tab bar).
+- All no longer freezes the page while its rows load, uses X's own rows again, and loads reposts through X's own code.
+- Less stalling while scrolling, opening posts and going back.
+- Flag emoji in X's new layout; fixed the language model download failing with 406; translate button matches Edit image.
+- Withdrawn: 4.0.50 unloaded All posts far off screen. It broke loading and was undone in 4.0.51.
+
+## 0.3.0: image translation (was 4.0.30–4.0.39, 2026-11-30)
+
+- Reads the text in images and translates it in place. Runs in a background worker and uses the GPU when available.
+- Translate button on images, beside X's Edit image button.
+- All tab finds X's timeline code by its exports.
+
+## 0.2.0: All tab and compact layout (was 4.0.0–4.0.29, 2026-11-28 to 2026-11-29)
+
+- Profile All tab: posts and reposts merged in order, pages through X's data layer, Back keeps your place.
+- Compact layout, hidden suggestions, Classic X support.
+- Settings panel above the floating Grok button, scrollable accounts list, dock and drawer fixes, color emoji.
+- Old versions 4.0.13–4.0.18 and 4.0.20 were never published.
+
+## 0.1.0: first release (was 3.0.0, 2026-11-27)
+
+Media layouts and the country flag emoji fix.
