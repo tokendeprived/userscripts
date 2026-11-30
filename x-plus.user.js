@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.41
+// @version      4.0.42
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -773,20 +773,39 @@ https://github.com/nitotm/efficient-language-detector-js
       .filter(name => timelineAsset.test(name)).slice(0, 12);
   }
 
+  // The bundler wraps each CommonJS module (React and ReactDOM among them) in a lazy getter shaped like
+  // ()=>(t||(e((t={exports:{}}).exports,t,t.exports),e=null),t.exports). Export names change on every
+  // deploy, so React and ReactDOM are found by that shape and by what the getter returns.
+  const lazyModule = /^\(\)=>\(\w+\|\|\(\w+\(\(\w+=\{exports:\{\}\}\)\.exports/;
+
+  function reactExports(module) {
+    let react = null;
+    let dom = null;
+    try {
+      for (const value of Object.values(module)) {
+        if (typeof value !== 'function' || value.length || !lazyModule.test(Function.prototype.toString.call(value))) continue;
+        let exports;
+        try {
+          exports = value();
+        } catch {
+          continue;
+        }
+        if (!exports || typeof exports !== 'object') continue;
+        if (!react && typeof exports.createElement === 'function' && typeof exports.useState === 'function') react = exports;
+        if (!dom && typeof exports.createRoot === 'function') dom = exports;
+        if (react && dom) return { react, dom };
+      }
+    } catch {
+      // A chunk that cannot be read this way is simply not the one.
+    }
+    return null;
+  }
+
   function probeTimelineBundle(url) {
     return Promise.race([
       import(url),
       new Promise((resolve, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
-    ]).then(module => {
-      try {
-        const react = typeof module.ip === 'function' ? module.ip() : null;
-        const dom = typeof module.uf === 'function' ? module.uf() : null;
-        return !!(react && typeof react.createElement === 'function' && dom && typeof dom.createRoot === 'function');
-      } catch {
-        // Some chunks export functions named ip and uf that are something else entirely.
-        return false;
-      }
-    }, () => false);
+    ]).then(module => !!reactExports(module), () => false);
   }
 
   function discoverTimelineBundle(pageWindow) {
@@ -1045,7 +1064,7 @@ https://github.com/nitotm/efficient-language-detector-js
         loading++;
         mounts.set(slot, mount);
         slot.dataset.xpaNativeMounting = '1';
-        imports ??= import(url).then(module => ({ react: module.ip(), dom: module.uf() }));
+        imports ??= import(url).then(reactExports);
         imports.then(({ react, dom }) => {
           if (!slot.isConnected || mount.root === null) return;
           mount.root = dom.createRoot(slot, { onUncaughtError: error => { mount.error = String(error?.message ?? error).slice(0, 200); } });
@@ -3902,13 +3921,27 @@ https://github.com/nitotm/efficient-language-detector-js
       }
     }
 
+    // Reading a computed colour recalculates the whole page's styles, so it is read again only when
+    // the theme or the native tab's selected state or classes change.
+    let tabInkKey = '';
+    let tabInk = {};
+
     function syncTabColor(first) {
       const native = first.matches('[role="tab"]') ? first : first.querySelector('[role="tab"]');
       if (!native) return;
       const labels = document.createTreeWalker(native, NodeFilter.SHOW_TEXT);
+      let checked = false;
       while (labels.nextNode()) {
         const label = labels.currentNode;
         if (!label.textContent.trim()) continue;
+        if (!checked) {
+          checked = true;
+          const key = [alignEpoch, native.getAttribute('aria-selected'), native.hasAttribute('data-active'),
+            native.className, label.parentElement.className].join('|');
+          if (key === tabInkKey && tabInk.native === native && tabInk.tab === tab) return;
+          tabInkKey = key;
+          tabInk = { native, tab };
+        }
         const color = getComputedStyle(label.parentElement).color;
         if (!color || color === 'transparent' || color === 'rgba(0, 0, 0, 0)') continue;
         if (tab.style.getPropertyValue('--xpa-tab-ink') !== color) tab.style.setProperty('--xpa-tab-ink', color);
