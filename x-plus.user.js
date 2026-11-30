@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.35
+// @version      4.0.36
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -738,6 +738,20 @@ https://github.com/nitotm/efficient-language-detector-js
   // @@READER_START@@
   function profileRoute(pathname) {
     return pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/(with_replies|reposts|media|likes|highlights|articles))?\/?$/);
+  }
+
+  // X serves two different web apps and which one loads varies by session. The newer one runs from
+  // x-web chunks and keeps its timeline in Relay under urt: ids; the older one runs from
+  // responsive-web chunks with #react-root and no Relay timeline. Only the newer one is supported:
+  // the older one keeps the iframe route and cannot read timelines in order from the page.
+  function uiVariant(pageWindow) {
+    const doc = pageWindow?.document;
+    if (!doc) return 'unknown';
+    if (doc.querySelector('[id^="urt:profile:"], [id^="urt:reposts:"]')) return 'x-web';
+    const names = pageWindow.performance?.getEntriesByType?.('resource')?.map(entry => entry.name) ?? [];
+    if (names.some(name => name.includes('/x-web/x-web/entry-client'))) return 'x-web';
+    if (doc.getElementById('react-root') || names.some(name => name.includes('/responsive-web/client-web/'))) return 'legacy';
+    return 'unknown';
   }
 
   // The All tab can only mount X's own rows when it can reach the React instance X's page runs on.
@@ -4153,6 +4167,7 @@ https://github.com/nitotm/efficient-language-detector-js
     function inspectFrameDiag(feed) {
       const parts = [];
       let blocked = false;
+      parts.push('ui=' + uiVariant(pageWindow));
       if (feed.readerInit) parts.push('reader');
       else parts.push('no-reader');
       if (feed.seenOps?.length) parts.push('ops=' + feed.seenOps.slice(0, 5).join('|'));
@@ -4426,6 +4441,8 @@ https://github.com/nitotm/efficient-language-detector-js
       footer.append(spinner(), status, more);
       panel.append(entries, nativeStatus, footer);
       current.timeline.before(panel);
+      // Names the page build and whether rows can be X's own, so a report of missing buttons says why.
+      console.info('[X Plus] All tab on', uiVariant(pageWindow), nativeTimelineBundle() ? 'live rows' : 'copied rows');
       current.timeline.classList.add('xpa-native-hidden');
 
       if (nativePosts?.key !== current.key) {
