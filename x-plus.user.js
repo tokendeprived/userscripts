@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.32
+// @version      4.0.33
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -2099,7 +2099,7 @@ https://github.com/nitotm/efficient-language-detector-js
           box-shadow: 0 1px 2px #00000024, 0 8px 22px #0000002b;
           backdrop-filter: blur(16px) saturate(1.6);
           -webkit-backdrop-filter: blur(16px) saturate(1.6);
-          transform: translateX(-100%);
+          transform: translate(-100%, -100%);
           animation: xplus-trigger-in 130ms cubic-bezier(.2, .8, .3, 1) both;
         }
         .trigger:hover { border-color: light-dark(#126d6359, #73d8c073); }
@@ -2336,19 +2336,23 @@ https://github.com/nitotm/efficient-language-detector-js
       return { top: rect.top + y, left: rect.left + x, right: rect.right + x, bottom: rect.bottom + y };
     }
 
+    // The button sits in the bottom-right corner of the image, in page coordinates, so it scrolls with the
+    // image instead of being pinned to the window. Images in a fixed container (the photo viewer) do not
+    // scroll with the page, so for those the button uses the part of the image that is on screen.
     function positionButton() {
       const rect = hoveredImage && hoveredImage !== selectedImage && imageRect(hoveredImage);
-      const box = rect && visibleBox(rect);
-      if (!box) {
+      const visible = rect && visibleBox(rect);
+      if (!visible) {
         trigger.style.display = 'none';
         return;
       }
-      anchorTo(spaceFor(hoveredImage));
+      const next = spaceFor(hoveredImage);
+      anchorTo(next);
       measure();
-      const anchor = local(box);
+      const corner = local(next === 'document' ? rect : visible);
       trigger.style.display = 'inline-flex';
-      trigger.style.top = `${anchor.top + 10}px`;
-      trigger.style.left = `${anchor.right - 10}px`;
+      trigger.style.top = `${corner.bottom - 10}px`;
+      trigger.style.left = `${corner.right - 10}px`;
     }
 
     let placementFrame = 0;
