@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.34
+// @version      4.0.35
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -740,13 +740,52 @@ https://github.com/nitotm/efficient-language-detector-js
     return pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/(with_replies|reposts|media|likes|highlights|articles))?\/?$/);
   }
 
+  // The All tab can only mount X's own rows when it can reach the React instance X's page runs on.
+  // That chunk is named after a hash and changes on most deploys, so it is looked up among the
+  // chunks this page already loaded and checked by what it exports: React and createRoot. A copy
+  // fetched from the CDN would be a second React, whose hooks X's own components cannot use.
+  // Without it the All tab re-shows copied rows, so their action buttons open the post instead.
+  const timelineAsset = /^https:\/\/abs\.twimg\.com\/x-web\/x-web\/assets\/[^/]+\.js$/;
+
   let foundTimelineBundle;
-  function nativeTimelineBundle(pageWindow) {
-    // This is the X build used in the live proof of concept. Unknown builds keep the regular rows.
-    // Remember it once seen: the browser's resource log can fill up or be cleared later.
-    foundTimelineBundle ??= pageWindow.performance?.getEntriesByType?.('resource')
-      ?.find(entry => entry.name === 'https://abs.twimg.com/x-web/x-web/assets/BPn6P7s6.js')?.name;
+  let bundleLookup;
+
+  function nativeTimelineBundle() {
     return foundTimelineBundle;
+  }
+
+  function timelineBundleCandidates(pageWindow) {
+    return [...new Set(pageWindow?.performance?.getEntriesByType?.('resource')?.map(entry => entry.name) ?? [])]
+      .filter(name => timelineAsset.test(name)).slice(0, 12);
+  }
+
+  function probeTimelineBundle(url) {
+    return Promise.race([
+      import(url),
+      new Promise((resolve, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
+    ]).then(module => {
+      try {
+        const react = typeof module.ip === 'function' ? module.ip() : null;
+        const dom = typeof module.uf === 'function' ? module.uf() : null;
+        return !!(react && typeof react.createElement === 'function' && dom && typeof dom.createRoot === 'function');
+      } catch {
+        // Some chunks export functions named ip and uf that are something else entirely.
+        return false;
+      }
+    }, () => false);
+  }
+
+  function discoverTimelineBundle(pageWindow) {
+    if (foundTimelineBundle) return Promise.resolve(foundTimelineBundle);
+    bundleLookup ??= (async () => {
+      const deadline = Date.now() + 2500;
+      for (const url of timelineBundleCandidates(pageWindow)) {
+        if (Date.now() > deadline) break;
+        if (await probeTimelineBundle(url)) return (foundTimelineBundle = url);
+      }
+      return null;
+    })().catch(() => null).finally(() => { if (!foundTimelineBundle) bundleLookup = null; });
+    return bundleLookup;
   }
 
   function repostContext(article) {
@@ -946,7 +985,7 @@ https://github.com/nitotm/efficient-language-detector-js
         profile = key;
       }
       if (!key || !doc.getElementById('xpa-profile')) return;
-      const url = nativeTimelineBundle(pageWindow);
+      const url = nativeTimelineBundle();
       if (!url) return;
       const feed = route[2] === 'reposts' ? 'reposts' : !route[2] ? 'posts' : null;
       if (feed && !runtimes.has(feed)) {
@@ -4090,6 +4129,17 @@ https://github.com/nitotm/efficient-language-detector-js
       if (link && (link.origin !== location.origin || !/\/status\/\d+(?:\/|$)/.test(link.pathname)
         || link.target === '_blank' && !photo)) return;
       if (!link && event.target.closest('button, [role="button"], [role="group"]') && card.querySelector('.xpa-native-mount article')) return;
+      // A copied row has no X handlers behind its action bar, so open the post instead of swallowing
+      // the click: there the like and reply buttons are X's own.
+      if (!card.querySelector('.xpa-native-mount article') && event.target.closest('[role="group"] button')) {
+        const href = card.dataset.xpaHref;
+        if (href) {
+          event.preventDefault();
+          savePosition(current);
+          location.assign(href);
+        }
+        return;
+      }
       savePosition(current);
     }
 
@@ -4319,7 +4369,23 @@ https://github.com/nitotm/efficient-language-detector-js
       return current.footer.getBoundingClientRect().top < innerHeight * 3 + 350;
     }
 
-    function open(current, inline = Boolean(nativeTimelineBundle(pageWindow))) {
+    // Opening waits for the bundle lookup when the page has not named its chunk yet, so the All tab
+    // gets X's own rows. If the lookup finds nothing, the iframe route is still available.
+    function openWhenReady(current) {
+      if (view || !current?.timeline?.isConnected) return;
+      if (nativeTimelineBundle() || !timelineBundleCandidates(pageWindow).length) {
+        open(current);
+        return;
+      }
+      const key = current.key;
+      discoverTimelineBundle(pageWindow).then(() => {
+        if (view || getProfile()?.key !== key || !current.timeline?.isConnected) return;
+        // Uses X's rows when the lookup succeeded, and the iframe route when it did not.
+        open(current);
+      });
+    }
+
+    function open(current, inline = Boolean(nativeTimelineBundle())) {
       if (!current?.timeline?.isConnected || view) return;
       if (parked) {
         const kept = parked;
@@ -4478,7 +4544,7 @@ https://github.com/nitotm/efficient-language-detector-js
         const ordered = [...current.rows].filter(([, item]) => item.time > boundary)
           .sort(([, a], [, b]) => b.time - a.time || b.eventId.length - a.eventId.length || b.eventId.localeCompare(a.eventId));
         current.visible = ordered;
-        const canMountNative = !!nativeTimelineBundle(pageWindow);
+        const canMountNative = !!nativeTimelineBundle();
         let cursor = current.entries.firstElementChild;
         for (const [key, item] of ordered) {
           const cached = current.feeds[item.feed]?.domCache?.get(item.postId);
@@ -4614,6 +4680,8 @@ https://github.com/nitotm/efficient-language-detector-js
     return {
       sync(openByDefault) {
         const current = getProfile();
+        // Start looking for X's bundle before All is opened, so the first click does not wait for it.
+        if (current && !nativeTimelineBundle()) discoverTimelineBundle(pageWindow);
         if (!current && view?.inline && location.hash === hash
           && profileRoute(location.pathname)?.[1]?.toLowerCase() === view.key) return;
         if (!current || profile?.key !== current.key) {
@@ -4682,7 +4750,7 @@ https://github.com/nitotm/efficient-language-detector-js
             if (fresh) {
               profile = fresh;
               if (view && (!view.panel.isConnected || view.timeline !== fresh.timeline)) closeView();
-              open(fresh);
+              openWhenReady(fresh);
             }
           });
           current.first.before(tabRoot);
@@ -4697,7 +4765,7 @@ https://github.com/nitotm/efficient-language-detector-js
         } else if (view && (!active || !view.panel.isConnected || !view.timeline.isConnected || view.timeline !== current.timeline)) {
           closeView();
         }
-        if (active && current.timeline) open(current);
+        if (active && current.timeline) openWhenReady(current);
         selection(!!view);
         syncTabColor(current.first);
       },
