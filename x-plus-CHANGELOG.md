@@ -17,6 +17,16 @@ than the installed one, so a revert still ships as a new version.
 Each published version gets the commit message `X Plus <version>: <what changed>`
 and a git tag `x-plus-v<version>`.
 
+## 0.5.0 (2026-11-30)
+
+- All no longer works around a missing feed. When X Plus can't get X's own way of loading a profile's
+  posts or reposts (usually because X changed something), All now says "All is broken" and names
+  what it can't load, with a Retry button. Before, it quietly switched X's hidden list between Posts
+  and Reposts to load the pages some other way, which could move the page around unexpectedly.
+- One reader for X's timeline data instead of two near-identical copies (one for X's network replies,
+  one for X's in-page data store). It reads only what All uses, and now also reads threads from the data store.
+- About 250 lines shorter.
+
 ## 0.4.2 (2026-11-30)
 
 - Extension: the All tab now uses X's own posts, as the userscript does.
