@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.44
+// @version      4.0.45
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -2161,35 +2161,29 @@ https://github.com/nitotm/efficient-language-detector-js
         button, select { font: inherit; }
         button { cursor: pointer; }
 
+        /* Matches X's own Edit image button beside it: a 32px dark glass circle with only the symbol, which
+           on hover gives way to the name of the action. Dark in both themes, as X's is, since it sits on
+           the photo rather than on the page. */
         .trigger {
-          position: absolute; z-index: 2; display: none; align-items: center; justify-content: flex-start;
-          box-sizing: border-box; width: max-content; max-width: 30px; height: 30px; padding: 0 0 0 6px;
-          gap: 0; overflow: hidden; border-radius: 999px;
-          border: 1px solid light-dark(#0f141920, #ffffff2b);
-          background: light-dark(#fffffff5, #0c1117eb);
-          color: light-dark(#0f1419, #e9f1ff);
-          font: 600 13px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-          box-shadow: 0 1px 2px #00000024, 0 8px 22px #0000002b;
-          backdrop-filter: blur(16px) saturate(1.6);
-          -webkit-backdrop-filter: blur(16px) saturate(1.6);
+          position: absolute; z-index: 2; display: none; align-items: center; justify-content: center;
+          box-sizing: border-box; width: max-content; min-width: 32px; max-width: 32px; height: 32px; padding: 0;
+          overflow: hidden; border: 0; border-radius: 9999px;
+          background: #00000066; color: #fff;
+          font: 500 14px/16px TwitterChirp, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+          backdrop-filter: blur(16px);
+          -webkit-backdrop-filter: blur(16px);
           transform: translate(-100%, -100%);
-          transition: max-width 170ms cubic-bezier(.2, .8, .3, 1), padding 170ms cubic-bezier(.2, .8, .3, 1),
-            gap 170ms cubic-bezier(.2, .8, .3, 1), border-color 120ms ease;
-          animation: xplus-trigger-in 130ms cubic-bezier(.2, .8, .3, 1) both;
+          transition: max-width 200ms cubic-bezier(.4, 0, .2, 1), background-color 150ms cubic-bezier(.4, 0, .2, 1);
+          animation: xplus-trigger-in 130ms cubic-bezier(.4, 0, .2, 1) both;
         }
-        /* Like the edit-media button: a plain symbol until you hover it, then a pill that names the action.
-           Content is start-aligned with a 6px inset (1px border + 6px + 16px glyph + 6px + 1px = 30px):
-           centring it would push the glyph out of the clipped circle, because the hidden label still
-           takes up room. */
-        .trigger:is(:hover, :focus-visible) {
-          max-width: 130px; padding: 0 10px 0 6px; gap: 6px;
-          border-color: light-dark(#126d6359, #73d8c073);
-        }
-        .trigger:active { scale: .96; }
-        .trigger:focus-visible { outline: 2px solid light-dark(#126d63, #73d8c0); outline-offset: 2px; }
-        .trigger svg { flex: none; width: 16px; height: 16px; opacity: .82; }
-        .trigger .label { flex: none; opacity: 0; white-space: nowrap; transition: opacity 80ms ease; }
-        .trigger:is(:hover, :focus-visible) .label { opacity: 1; transition: opacity 80ms ease 110ms; }
+        .trigger:is(:hover, :focus-visible) { max-width: 160px; background: #00000080; }
+        .trigger:active { background: #00000099; }
+        .trigger:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+        .trigger svg { position: absolute; top: 8px; left: 8px; width: 16px; height: 16px;
+          transition: opacity 120ms ease, scale 120ms ease; }
+        .trigger .label { flex: none; padding: 0 16px; white-space: nowrap; opacity: 0; transition: opacity 120ms ease; }
+        .trigger:is(:hover, :focus-visible) svg { opacity: 0; scale: .8; }
+        .trigger:is(:hover, :focus-visible) .label { opacity: 1; transition: opacity 150ms ease 60ms; }
         @keyframes xplus-trigger-in { from { opacity: 0; scale: .92; } }
 
         [hidden] { display: none !important; }
@@ -2452,7 +2446,7 @@ https://github.com/nitotm/efficient-language-detector-js
           const box = edit.getBoundingClientRect();
           if (box.width && box.left >= rect.left && box.right <= rect.right + 1
             && box.top >= rect.top && box.bottom <= rect.bottom + 1) {
-            const offset = { right: rect.right - box.left + 6, bottom: rect.bottom - box.bottom + (box.height - 30) / 2 };
+            const offset = { right: rect.right - box.left + 6, bottom: rect.bottom - box.bottom + (box.height - 32) / 2 };
             cornerOffsets.set(image, offset);
             return offset;
           }
@@ -3625,7 +3619,7 @@ https://github.com/nitotm/efficient-language-detector-js
     const names = ['posts', 'reposts'];
     const renderedSources = new WeakMap();
     const rowItems = new WeakMap();
-    let nav, tab, tabRoot, profile, view, dismissed, nativePosts, savedFeed, returningProfile, photoViewer, parked;
+    let nav, tab, tabRoot, profile, view, dismissed, nativePosts, savedFeed, returningProfile, photoViewer, parked, leaveWatch;
 
     GM_addStyle(`
       [role="tablist"] .xpa-tab { position:relative; display:flex !important; justify-content:center; align-items:center;
@@ -3641,9 +3635,15 @@ https://github.com/nitotm/efficient-language-detector-js
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) div:empty {
         visibility:hidden !important; opacity:0 !important;
       }
+      /* X's own tab stays selected in X's state while All covers it; it is only drawn as unselected.
+         Changing its attributes instead would fight React and leave the tab stuck later. */
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) {
-        opacity:.65 !important; color:var(--x-fg-secondary, inherit) !important; font-weight:500 !important;
+        color:var(--x-fg-secondary, inherit) !important; font-weight:500 !important;
       }
+      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab)
+        [class*="group-not-data-active/tab:translate-x-3"] { translate:.75rem 0 !important; }
+      [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab)
+        [class*="group-not-data-active/tab:translate-x-3"]:dir(rtl) { translate:-.75rem 0 !important; }
       [role="tablist"]:has(.xpa-tab[aria-selected="true"]) [role="tab"]:not(.xpa-tab) span {
         font-weight:500 !important;
       }
@@ -3911,19 +3911,6 @@ https://github.com/nitotm/efficient-language-detector-js
       return null;
     }
 
-    function restoreNative(node, active) {
-      if (!node) return;
-      node.classList.remove('xpa-native-tab');
-      if (node.dataset.xpaHadActive === '1') {
-        if (active) node.setAttribute('data-active', '');
-        delete node.dataset.xpaHadActive;
-      }
-      if (node.dataset.xpaHadSelected === '1') {
-        if (active) node.setAttribute('aria-selected', 'true');
-        delete node.dataset.xpaHadSelected;
-      }
-    }
-
     // Reading a computed colour recalculates the whole page's styles, so it is read again only when
     // the theme or the native tab's selected state or classes change.
     let tabInkKey = '';
@@ -3954,28 +3941,6 @@ https://github.com/nitotm/efficient-language-detector-js
 
     function selection(active) {
       if (!nav || !tab) return;
-      if (!active) {
-        const path = location.pathname.toLowerCase().replace(/\/$/, '');
-        const native = [...nav.querySelectorAll('[role="tab"]:not(.xpa-tab)')];
-        const selected = profileRoute(path)?.[2]
-          ? native.find(node => node.pathname?.toLowerCase().replace(/\/$/, '') === path)
-          : native[0];
-        for (const node of nav.querySelectorAll('.xpa-native-tab')) restoreNative(node, !selected || node === selected);
-      } else {
-        for (const native of nav.querySelectorAll('[role="tab"]:not(.xpa-tab)')) {
-          if (native.getAttribute('aria-selected') === 'true' || native.hasAttribute('data-active')) {
-            native.classList.add('xpa-native-tab');
-            if (native.hasAttribute('data-active')) {
-              native.dataset.xpaHadActive = '1';
-              native.removeAttribute('data-active');
-            }
-            if (native.getAttribute('aria-selected') === 'true') {
-              native.dataset.xpaHadSelected = '1';
-              native.setAttribute('aria-selected', 'false');
-            }
-          }
-        }
-      }
       const value = String(active);
       if (tab.getAttribute('aria-selected') !== value) tab.setAttribute('aria-selected', value);
       if (active) tab.setAttribute('data-active', '');
@@ -4167,11 +4132,33 @@ https://github.com/nitotm/efficient-language-detector-js
         pageWindow.postMessage({ type: 'xplus:inline-fetch', session: current.inline, profile: current.key, feed: kind, cursor },
           location.origin);
       }
-      if (needs.every(([, feed]) => !feed.noQuery)) return;
-      const pendingRows = Object.entries(current.feeds).filter(([kind, feed]) => feed.sweptThrough !== feed.oldest && missingNativeRow(current, kind));
       const fallback = needs.filter(([, feed]) => feed.noQuery);
+      const pendingRows = fallback.length ? Object.entries(current.feeds)
+        .filter(([kind, feed]) => feed.sweptThrough !== feed.oldest && missingNativeRow(current, kind)) : [];
       const target = fallback.find(([kind]) => kind === name) ?? fallback[0] ?? pendingRows.find(([kind]) => kind === name) ?? pendingRows[0];
-      if (!target) return;
+      // X finishes route changes in the order they load, not the order they were made, so two quick
+      // switches can leave its tab on one feed and its list on the other. Wait for X to settle on a
+      // feed before moving it again, and correct it if it settled wrong.
+      const tabFeed = nativeTabFeed(native);
+      const settled = tabFeed === null || tabFeed === (name ?? 'other');
+      if (!settled) {
+        current.unsettledSince ??= Date.now();
+        // A few tries at most: a layout this misreads must not reload X's list over and over.
+        if (name && Date.now() - current.unsettledSince > 1500 && (current.resyncs ?? 0) < 3) {
+          current.unsettledSince = null;
+          current.resyncs = (current.resyncs ?? 0) + 1;
+          showNativeFeed(current, native, name);
+        }
+        if ((current.resyncs ?? 0) < 3) return;
+      }
+      current.unsettledSince = null;
+      if (!target) {
+        // Nothing more is needed from X's own list, so put X back on Posts. Left on Reposts, X would keep
+        // its Reposts list and tab: closing All or pressing Posts would show reposts until X caught up,
+        // and the address would point at Reposts.
+        if (name !== 'posts') showNativeFeed(current, native, 'posts');
+        return;
+      }
       const [next, feed] = target;
       if (next === name) {
         if (feed.ready && !scrollInlineTimeline(current, name, native.timeline, feed.waiting) && !feed.waiting) {
@@ -4179,9 +4166,25 @@ https://github.com/nitotm/efficient-language-detector-js
         }
         return;
       }
+      showNativeFeed(current, native, next);
+    }
+
+    // Which feed X's own tabs show as open: 'posts', 'reposts', or 'other'. Null when it can't tell.
+    function nativeTabFeed(native) {
+      const tabs = [...native.list.querySelectorAll('[role="tab"]:not(.xpa-tab)')];
+      const open = tabs.find(node => node.hasAttribute('data-active'))
+        ?? tabs.find(node => node.getAttribute('aria-selected') === 'true');
+      if (!open) return null;
+      if (open === tabs[0]) return 'posts';
+      return /\/reposts\/?$/i.test(open.pathname ?? '') ? 'reposts' : 'other';
+    }
+
+    // Moves X's own (hidden) list to another feed without a new history entry, the way X's router
+    // would on Back, so X loads that feed's pages.
+    function showNativeFeed(current, native, name) {
       const state = history.state;
       current.switching = { previous: native.timeline, at: Date.now(), y: scrollY };
-      history.replaceState(state, '', feed.url.pathname + hash);
+      history.replaceState(state, '', current.feeds[name].url.pathname + hash);
       pageWindow.dispatchEvent(new pageWindow.PopStateEvent('popstate', { state }));
       selection(true);
     }
@@ -4830,10 +4833,24 @@ https://github.com/nitotm/efficient-language-detector-js
       if (win && (event.source === win || event.source === win.wrappedJSObject)) receivePage(current, page.feed, page);
     });
 
-    document.addEventListener('click', event => {
+    // X still counts the tab it was on as open while All covers it, so pressing that tab would do nothing
+    // (or open its Posts menu) instead of showing it. That press only closes All, which shows it.
+    // Any other tab is X's to switch to; All just steps aside.
+    function nativeTabPress(event) {
       const clicked = event.target.closest?.('[role="tab"]');
-      if (clicked && clicked !== tab && nav?.contains(clicked)) dismiss();
-    }, true);
+      if (!clicked || clicked === tab || !nav?.contains(clicked) || tab?.getAttribute('aria-selected') !== 'true') return;
+      if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
+      if (event.type !== 'keydown' && (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) return;
+      const current = clicked.hasAttribute('data-active') || clicked.getAttribute('aria-selected') === 'true';
+      if (current) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      if (event.type === 'click' || event.type === 'keydown') dismiss();
+    }
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'keydown']) {
+      document.addEventListener(type, nativeTabPress, true);
+    }
 
     for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
       window.addEventListener(type, () => {
@@ -4869,6 +4886,22 @@ https://github.com/nitotm/efficient-language-detector-js
         const current = getProfile();
         // Start looking for X's bundle before All is opened, so the first click does not wait for it.
         if (current && !nativeTimelineBundle()) discoverTimelineBundle(pageWindow);
+        // X changes the address a moment before it draws the next page. Until the profile is actually
+        // gone, leave All as it is, so it does not drop back to X's list (or lose its tab) for that moment.
+        if (!current && nav?.isConnected && tab?.isConnected) {
+          if (view && !savedFeed && /\/status\/\d+/.test(location.pathname)) savePosition(view, false);
+          // Check again the moment X takes the profile off, before the next page is painted.
+          leaveWatch ??= new MutationObserver(() => {
+            if (nav?.isConnected && tab?.isConnected) return;
+            leaveWatch.disconnect();
+            leaveWatch = null;
+            onNavigate?.();
+          });
+          leaveWatch.observe(document.body, { childList: true, subtree: true });
+          return;
+        }
+        leaveWatch?.disconnect();
+        leaveWatch = null;
         if (!current && view?.inline && location.hash === hash
           && profileRoute(location.pathname)?.[1]?.toLowerCase() === view.key) return;
         if (!current || profile?.key !== current.key) {
@@ -4940,6 +4973,9 @@ https://github.com/nitotm/efficient-language-detector-js
               openWhenReady(fresh);
             }
           });
+          // A tab from an earlier visit can still be in a tablist X kept on the page.
+          for (const stray of current.list.querySelectorAll('[data-xpa-tab-root]')) stray.remove();
+          tabRoot.dataset.xpaTabRoot = '';
           current.first.before(tabRoot);
         }
 
@@ -4953,7 +4989,9 @@ https://github.com/nitotm/efficient-language-detector-js
           closeView();
         }
         if (active && current.timeline) openWhenReady(current);
-        selection(!!view);
+        // Shown as selected from the start when All is opening, not only once its rows are ready, so the
+        // highlight does not jump from X's tab to All while the page loads.
+        selection(!!view || active);
         syncTabColor(current.first);
       },
     };
