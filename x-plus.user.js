@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      0.4.2
+// @version      0.5.0
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1210,6 +1210,109 @@ https://github.com/nitotm/efficient-language-detector-js
     }, 350);
   }
 
+  // One post from a page of a profile's timeline, with only what All uses: when it happened (the repost
+  // time, for reposts), which post it is, and what X's drawing of it should contain (avatar, photos, a
+  // link card's picture), so All knows when X has finished drawing it. The same data comes as X's network
+  // replies and as records in X's Relay store, where nested objects are links to other records
+  // ({ __ref } and { __refs }). `link` follows those links; for a network reply it returns values as they are.
+  function timelineItem(entryId, itemContent, feed, link) {
+    if (!itemContent || /^promoted-/i.test(entryId) || itemContent.promotedMetadata || itemContent.promoted_metadata) return null;
+    // A post X shows with a notice comes wrapped: TweetWithVisibilityResults { tweet }.
+    const post = value => {
+      const node = link(value);
+      return link(node?.tweet) ?? node;
+    };
+    const result = post(link(itemContent.tweet_results)?.result);
+    if (!result) return null;
+    const legacy = link(result.legacy);
+    const time = Number(link(result.details)?.created_at_ms ?? Date.parse(legacy?.created_at));
+    const eventId = result.rest_id ?? legacy?.id_str ?? entryId.match(/^tweet-(\d+)$/)?.[1];
+    if (typeof eventId !== 'string' || !/^\d+$/.test(eventId) || !Number.isSafeInteger(time) || time <= 0) return null;
+    const retweeted = link(legacy?.retweeted_status_results ?? legacy?.retweeted_status_result
+      ?? result.retweeted_status_results ?? result.retweeted_status_result)?.result;
+    // Classic X can list a retweet among UserTweets: the reposts feed shows it, but its time still counts here.
+    if (feed === 'posts' && retweeted) return { time };
+    const original = feed === 'reposts' ? post(retweeted) : result;
+    const author = link(link(link(original?.core)?.user_results)?.result);
+    const handle = link(author?.core)?.screen_name ?? link(author?.legacy)?.screen_name;
+    const postId = original?.rest_id ?? link(original?.legacy)?.id_str;
+    // A post that is no longer available still counts toward how far back this page reaches.
+    if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return { time };
+    const photos = timelinePhotos(original, link);
+    return {
+      eventId, time, postId, handle,
+      avatar: link(author.avatar)?.image_url || link(author.legacy)?.profile_image_url_https,
+      photos,
+      card: photos.length ? null : timelineCard(original, link),
+    };
+  }
+
+  function linkedList(value, link) {
+    const items = link(value);
+    return Array.isArray(items) ? items.map(link).filter(Boolean) : [];
+  }
+
+  function timelinePhotos(post, link) {
+    const photos = [];
+    for (const media of linkedList(post.media_entities2, link)) {
+      const info = link(media.media_info);
+      const url = info?.original_img_url ?? link(info?.preview_image)?.url ?? media.media_url_https;
+      if (typeof url === 'string') photos.push({ url, isVideo: /video|gif/i.test(info?.__typename ?? media.type ?? '') });
+    }
+    if (!photos.length) {
+      for (const media of linkedList(link(link(post.legacy)?.extended_entities)?.media, link)) {
+        if (typeof media.media_url_https === 'string') {
+          photos.push({ url: media.media_url_https, isVideo: media.type === 'video' || media.type === 'animated_gif' });
+        }
+      }
+    }
+    return photos.slice(0, 4);
+  }
+
+  // Only a link card's picture matters here: All waits for it before it shows X's drawing of the post.
+  function timelineCard(post, link) {
+    const values = linkedList(link(link(post.card)?.legacy)?.binding_values, link);
+    for (const key of ['photo_image_full_size_large', 'summary_photo_image_large', 'thumbnail_image_large',
+      'summary_photo_image', 'thumbnail_image', 'photo_image_full_size', 'player_image']) {
+      const image = link(link(values.find(entry => entry.key === key)?.value)?.image_value)?.url;
+      if (typeof image === 'string') return { image };
+    }
+    return null;
+  }
+
+  // One page of a timeline: its posts, how far back it reaches, the cursor for the next page, and whether it is the last.
+  function readInstructions(instructions, feed, link) {
+    let bottom = null;
+    let done = false;
+    let oldest = null;
+    const entries = [];
+    for (const instruction of instructions) {
+      const kind = instruction.__typename ?? instruction.type;
+      if (kind === 'TimelineTerminateTimeline' && /bottom/i.test(instruction.direction)) done = true;
+      const batch = kind === 'TimelineAddEntries' ? linkedList(instruction.entries, link)
+        : kind === 'TimelineReplaceEntry' ? [link(instruction.entry)].filter(Boolean) : [];
+      for (const entry of batch) {
+        const content = link(entry.content);
+        if (!content) continue;
+        if (/^bottom$/i.test(content.cursor_type ?? content.cursorType)) bottom = content.value ?? null;
+        const entryId = entry.entry_id ?? entry.entryId ?? '';
+        const direct = link(content.content ?? content.itemContent);
+        // A thread comes as a module, with each of its posts as an item of its own.
+        const items = direct ? [timelineItem(entryId, direct, feed, link)]
+          : linkedList(content.items, link).map(module => {
+            const item = link(module.item);
+            return timelineItem(module.entryId ?? module.entry_id ?? entryId, link(item?.itemContent ?? item?.content), feed, link);
+          });
+        for (const item of items) {
+          if (!item) continue;
+          oldest = oldest === null ? item.time : Math.min(oldest, item.time);
+          if (item.postId) entries.push(item);
+        }
+      }
+    }
+    return { entries, oldest, bottom, done };
+  }
+
   function readRelayFeed(doc, feed, screenName, seenCursors) {
     const operation = feed === 'posts' ? 'UserOriginalsTimeline' : 'UserRepostsTimeline';
     const start = doc?.querySelector?.('[id^="urt:profile:"], [id^="urt:reposts:"]')
@@ -1226,125 +1329,14 @@ https://github.com/nitotm/efficient-language-detector-js
       }
     }
     if (!source) return [];
-
-    const deref = value => {
-      if (!value) return null;
-      if (typeof value === 'string') return source.get(value) ?? null;
-      if (typeof value === 'object' && typeof value.__ref === 'string') return source.get(value.__ref) ?? null;
-      return value;
-    };
-    const derefList = value => Array.isArray(value?.__refs)
-      ? value.__refs.map(id => source.get(id)).filter(Boolean)
-      : Array.isArray(value) ? value.map(deref).filter(Boolean) : [];
-    const unwrapTweet = ref => {
-      const node = deref(ref);
-      return node?.tweet ? deref(node.tweet) : node;
-    };
-
-    function verifiedKind(author) {
-      const ver = deref(author?.verification);
-      const type = ver?.verified_type ?? deref(author?.legacy)?.verified_type;
-      if (type === 'Business') return 'business';
-      if (type === 'Government') return 'government';
-      if (ver?.is_blue_verified || author?.is_blue_verified) return 'blue';
-      return null;
-    }
-
-    function extractMedia(tweet, legacy) {
-      const photos = [];
-      for (const item of derefList(tweet.media_entities2)) {
-        const info = deref(item?.media_info);
-        const url = info?.original_img_url ?? deref(info?.preview_image)?.url ?? item?.media_url_https;
-        if (typeof url === 'string') {
-          const kind = info?.__typename ?? item?.type ?? '';
-          photos.push({ url, isVideo: /video|gif/i.test(kind) });
-        }
-      }
-      if (!photos.length) {
-        for (const item of derefList(deref(legacy?.extended_entities)?.media)) {
-          if (typeof item?.media_url_https === 'string') {
-            photos.push({ url: item.media_url_https, isVideo: item.type === 'video' || item.type === 'animated_gif' });
-          }
-        }
-      }
-      return photos.slice(0, 4);
-    }
-
-    function extractCard(tweet) {
-      const cardLegacy = deref(deref(tweet.card)?.legacy);
-      if (!cardLegacy) return null;
-      const bindings = derefList(cardLegacy.binding_values);
-      if (!bindings.length) return null;
-      const str = key => {
-        const match = bindings.find(b => b?.key === key);
-        const val = deref(match?.value)?.string_value;
-        return typeof val === 'string' && val.trim() ? val.trim() : '';
-      };
-      let image;
-      for (const key of ['photo_image_full_size_large', 'summary_photo_image_large', 'thumbnail_image_large', 'summary_photo_image', 'thumbnail_image', 'photo_image_full_size', 'player_image']) {
-        const match = bindings.find(b => b?.key === key);
-        const url = deref(deref(match?.value)?.image_value)?.url;
-        if (typeof url === 'string') { image = url; break; }
-      }
-      const url = str('card_url') || cardLegacy.url || '';
-      const title = str('title');
-      let domain = str('vanity_url') || str('domain');
-      if (!domain && /^https?:\/\//i.test(url)) {
-        try {
-          const host = new URL(url).hostname.replace(/^www\./i, '');
-          if (host !== 't.co') domain = host;
-        } catch {}
-      }
-      if (!image && !title) return null;
-      return { url, title, domain, image };
-    }
-
-    function extractUrls(tweet, legacy) {
-      const out = [];
-      const list = derefList(tweet.url_entities);
-      const fallback = derefList(deref(legacy?.entities)?.urls);
-      for (const u of list.length ? list : fallback) {
-        const shortUrl = u?.url;
-        const expanded = u?.expanded_url ?? u?.url;
-        const display = u?.display_url ?? expanded;
-        if (typeof shortUrl === 'string') out.push({ url: shortUrl, display: display || shortUrl, expanded: expanded || shortUrl });
-      }
-      return out;
-    }
-
-    function extractQuote(tweet) {
-      const quoted = unwrapTweet(deref(tweet.quoted_tweet_results ?? tweet.quoted_status_result)?.result);
-      if (!quoted) return null;
-      const qDetails = deref(quoted.details);
-      const qLegacy = deref(quoted.legacy);
-      const qAuthor = deref(deref(deref(quoted.core)?.user_results)?.result);
-      const qAuthorCore = deref(qAuthor?.core);
-      const qAuthorLegacy = deref(qAuthor?.legacy);
-      const handle = qAuthorCore?.screen_name ?? qAuthorLegacy?.screen_name;
-      const postId = quoted.rest_id ?? qLegacy?.id_str;
-      if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return null;
-      const time = Number(qDetails?.created_at_ms ?? Date.parse(qLegacy?.created_at));
-      const note = deref(deref(deref(quoted.note_tweet)?.note_tweet_results)?.result);
-      const qPhotos = extractMedia(quoted, qLegacy);
-      return {
-        postId,
-        handle,
-        name: qAuthorCore?.name ?? qAuthorLegacy?.name ?? handle,
-        avatar: deref(qAuthor?.avatar)?.image_url || qAuthorLegacy?.profile_image_url_https,
-        squareAvatar: qAuthor?.profile_image_shape === 'Square',
-        verified: verifiedKind(qAuthor),
-        time: Number.isSafeInteger(time) && time > 0 ? time : null,
-        text: note?.text ?? qDetails?.full_text ?? qLegacy?.full_text ?? '',
-        media: qPhotos[0]?.url,
-      };
-    }
+    const link = value => typeof value?.__ref === 'string' ? source.get(value.__ref) ?? null
+      : Array.isArray(value?.__refs) ? value.__refs.map(id => source.get(id)) : value;
 
     const ids = typeof source.getRecordIDs === 'function'
       ? source.getRecordIDs()
       : Object.keys(source.toJSON?.() || {});
     const prefix = 'urt:server:TimelineTimeline:' + operation + '{';
     const pages = [];
-
     for (const id of ids) {
       if (!id.startsWith(prefix)) continue;
       const openBrace = id.indexOf('{');
@@ -1360,223 +1352,12 @@ https://github.com/nitotm/efficient-language-detector-js
       const cursor = vars.cursor || null;
       const cursorKey = cursor ?? '__initial__';
       if (seenCursors?.has(cursorKey)) continue;
-
-      const timeline = source.get(id);
-      const instructions = derefList(timeline?.instructions);
+      const instructions = linkedList(source.get(id)?.instructions, link);
       if (!instructions.length) continue;
-
-      let bottom = null;
-      let done = false;
-      let oldest = null;
-      const entries = [];
-
-      for (const instruction of instructions) {
-        const kind = instruction.__typename ?? instruction.type;
-        if (kind === 'TimelineTerminateTimeline' && /bottom/i.test(instruction.direction)) done = true;
-        const batch = kind === 'TimelineAddEntries' ? derefList(instruction.entries)
-          : kind === 'TimelineReplaceEntry' ? [deref(instruction.entry)].filter(Boolean) : [];
-        for (const entry of batch) {
-          const entryId = entry.entry_id ?? entry.entryId ?? '';
-          const content = deref(entry.content);
-          if (!content) continue;
-          if (/^bottom$/i.test(content.cursor_type ?? content.cursorType)) bottom = content.value ?? null;
-          const itemContent = deref(content.content ?? content.itemContent);
-          if (!itemContent || /^promoted-/i.test(entryId) || itemContent.promotedMetadata || itemContent.promoted_metadata) continue;
-          const tweetResults = deref(itemContent.tweet_results);
-          const result = unwrapTweet(tweetResults?.result);
-          if (!result) continue;
-          const details = deref(result.details);
-          const legacy = deref(result.legacy);
-          const time = Number(details?.created_at_ms ?? Date.parse(legacy?.created_at));
-          const eventId = result.rest_id ?? entryId.match(/^tweet-(\d+)$/)?.[1];
-          if (typeof eventId !== 'string' || !/^\d+$/.test(eventId) || !Number.isSafeInteger(time) || time <= 0) continue;
-          oldest = oldest === null ? time : Math.min(oldest, time);
-
-          const retweeted = feed === 'reposts'
-            ? deref(legacy?.retweeted_status_results ?? result.retweeted_status_results)
-            : null;
-          const original = feed === 'reposts' ? unwrapTweet(retweeted?.result) : result;
-          if (!original) continue;
-          const origDetails = deref(original.details);
-          const origLegacy = deref(original.legacy);
-          const origCore = deref(original.core);
-          const userResults = deref(origCore?.user_results);
-          const author = deref(userResults?.result);
-          const authorCore = deref(author?.core);
-          const authorLegacy = deref(author?.legacy);
-          const handle = authorCore?.screen_name ?? authorLegacy?.screen_name;
-          const name = authorCore?.name ?? authorLegacy?.name;
-          const postId = original.rest_id ?? origLegacy?.id_str;
-          if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) continue;
-
-          const postTimeRaw = Number(origDetails?.created_at_ms ?? Date.parse(origLegacy?.created_at));
-          const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
-          const noteTweet = deref(deref(deref(original.note_tweet)?.note_tweet_results)?.result);
-          const text = noteTweet?.text ?? origDetails?.full_text ?? origLegacy?.full_text ?? '';
-          const displayRange = noteTweet?.text ? null : (origDetails?.display_text_range ?? origLegacy?.display_text_range ?? null);
-          const avatar = deref(author?.avatar)?.image_url || authorLegacy?.profile_image_url_https;
-          const actor = deref(deref(deref(result.core)?.user_results)?.result);
-          const repostedBy = deref(actor?.core)?.name ?? deref(actor?.legacy)?.name;
-          const photos = extractMedia(original, origLegacy);
-          const card = photos.length ? null : extractCard(original);
-          const media = photos[0]?.url ?? card?.image;
-          const urls = extractUrls(original, origLegacy);
-          const quote = extractQuote(original);
-          const counts = deref(original.counts) ?? origLegacy ?? {};
-          const viewsRaw = Number(deref(original.views)?.count);
-          entries.push({
-            eventId, time, postTime, postId, handle, name: name ?? handle,
-            avatar, repostedBy, squareAvatar: author?.profile_image_shape === 'Square', verified: verifiedKind(author),
-            text, displayRange, urls, photos, card, quote, media,
-            counts: [counts.reply_count, counts.retweet_count, counts.favorite_count, Number.isFinite(viewsRaw) ? viewsRaw : null],
-          });
-        }
-      }
-
       seenCursors?.add(cursorKey);
-      pages.push({ cursor, knownCursor: true, entries, oldest, bottom, done });
+      pages.push({ cursor, knownCursor: true, ...readInstructions(instructions, feed, link) });
     }
     return pages;
-  }
-
-  function unpack(result) {
-    return result?.tweet ?? result;
-  }
-
-  function verifiedKind(author) {
-    const type = author?.verification?.verified_type ?? author?.legacy?.verified_type;
-    if (type === 'Business') return 'business';
-    if (type === 'Government') return 'government';
-    if (author?.verification?.is_blue_verified || author?.is_blue_verified) return 'blue';
-    return null;
-  }
-
-  function extractCard(original) {
-    const values = original?.card?.legacy?.binding_values;
-    if (!Array.isArray(values)) return null;
-    const str = key => {
-      const val = values.find(entry => entry?.key === key)?.value?.string_value;
-      return typeof val === 'string' && val.trim() ? val.trim() : '';
-    };
-    let image;
-    for (const key of ['photo_image_full_size_large', 'summary_photo_image_large', 'thumbnail_image_large', 'summary_photo_image', 'thumbnail_image', 'photo_image_full_size', 'player_image']) {
-      const match = values.find(entry => entry?.key === key && typeof entry?.value?.image_value?.url === 'string');
-      if (match) { image = match.value.image_value.url; break; }
-    }
-    const url = str('card_url') || original?.card?.legacy?.url || '';
-    const title = str('title');
-    let domain = str('vanity_url') || str('domain');
-    if (!domain && /^https?:\/\//i.test(url)) {
-      try {
-        const host = new URL(url).hostname.replace(/^www\./i, '');
-        if (host !== 't.co') domain = host;
-      } catch {}
-    }
-    if (!image && !title) return null;
-    return { url, title, domain, image };
-  }
-
-  function extractPhotos(original) {
-    const photos = [];
-    for (const item of original.media_entities2 ?? []) {
-      const url = item?.media_info?.original_img_url ?? item?.media_info?.preview_image?.url ?? item?.media_url_https;
-      if (typeof url === 'string') {
-        photos.push({ url, isVideo: /video|gif/i.test(item?.media_info?.__typename ?? item?.type ?? '') });
-      }
-    }
-    if (!photos.length) {
-      for (const item of original.legacy?.extended_entities?.media ?? []) {
-        if (typeof item?.media_url_https === 'string') {
-          photos.push({ url: item.media_url_https, isVideo: item.type === 'video' || item.type === 'animated_gif' });
-        }
-      }
-    }
-    return photos.slice(0, 4);
-  }
-
-  function extractQuote(original) {
-    const quoted = unpack((original.quoted_tweet_results ?? original.quoted_status_result)?.result);
-    if (!quoted) return null;
-    const author = quoted.core?.user_results?.result;
-    const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
-    const postId = quoted.rest_id ?? quoted.legacy?.id_str;
-    if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return null;
-    const time = Number(quoted.details?.created_at_ms ?? Date.parse(quoted.legacy?.created_at));
-    const qPhotos = extractPhotos(quoted);
-    return {
-      postId, handle,
-      name: author?.core?.name ?? author?.legacy?.name ?? handle,
-      avatar: author?.avatar?.image_url || author?.legacy?.profile_image_url_https,
-      squareAvatar: author?.profile_image_shape === 'Square',
-      verified: verifiedKind(author),
-      time: Number.isSafeInteger(time) && time > 0 ? time : null,
-      text: quoted.note_tweet?.note_tweet_results?.result?.text ?? quoted.details?.full_text ?? quoted.legacy?.full_text ?? '',
-      media: qPhotos[0]?.url,
-    };
-  }
-
-  function tweetItemData(entryId, itemContent, feed) {
-    if (/^promoted-/i.test(entryId) || itemContent?.promotedMetadata || itemContent?.promoted_metadata) return null;
-    const result = unpack(itemContent?.tweet_results?.result);
-    if (!result) return null;
-    const time = Number(result.details?.created_at_ms ?? Date.parse(result.legacy?.created_at));
-    const eventId = result.rest_id ?? result.legacy?.id_str ?? entryId.match(/^tweet-(\d+)$/)?.[1];
-    const rtResult = result.legacy?.retweeted_status_results?.result
-      ?? result.legacy?.retweeted_status_result?.result
-      ?? result.retweeted_status_results?.result
-      ?? result.retweeted_status_result?.result;
-    const validId = typeof eventId === 'string' && /^\d+$/.test(eventId);
-    // Even an unavailable original can extend the scanned time range.
-    if (!validId || !Number.isSafeInteger(time) || time <= 0) return null;
-    // On classic X, if UserTweets ever includes a retweet, let the reposts feed own it.
-    if (feed === 'posts' && rtResult) return { time };
-    const original = feed === 'reposts' ? unpack(rtResult) : result;
-    const author = original?.core?.user_results?.result;
-    const handle = author?.core?.screen_name ?? author?.legacy?.screen_name;
-    const name = author?.core?.name ?? author?.legacy?.name;
-    const postId = original?.rest_id ?? original?.legacy?.id_str;
-    if (!/^[A-Za-z0-9_]{1,15}$/.test(handle ?? '') || !/^\d+$/.test(postId ?? '')) return { time };
-    const postTimeRaw = Number(original.details?.created_at_ms ?? Date.parse(original.legacy?.created_at));
-    const postTime = Number.isSafeInteger(postTimeRaw) && postTimeRaw > 0 ? postTimeRaw : time;
-    const photos = extractPhotos(original);
-    const card = photos.length ? null : extractCard(original);
-    const media = photos[0]?.url ?? card?.image;
-    const noteText = original.note_tweet?.note_tweet_results?.result?.text;
-    const urls = (original.url_entities ?? original.legacy?.entities?.urls ?? [])
-      .filter(u => typeof u?.url === 'string')
-      .map(u => ({ url: u.url, display: u.display_url || u.expanded_url || u.url, expanded: u.expanded_url || u.url }));
-    const counts = original.counts ?? original.legacy ?? {};
-    const viewsRaw = Number(original.views?.count);
-    return {
-      eventId, time, postTime, postId, handle, name: name ?? handle,
-      avatar: author.avatar?.image_url || author.legacy?.profile_image_url_https,
-      repostedBy: feed === 'reposts' ? (result.core?.user_results?.result?.core?.name ?? result.core?.user_results?.result?.legacy?.name) : undefined,
-      squareAvatar: author?.profile_image_shape === 'Square',
-      verified: verifiedKind(author),
-      text: noteText ?? original.details?.full_text ?? original.legacy?.full_text ?? '',
-      displayRange: noteText ? null : (original.details?.display_text_range ?? original.legacy?.display_text_range ?? null),
-      urls, photos, card, quote: extractQuote(original), media,
-      counts: [counts.reply_count, counts.retweet_count, counts.favorite_count, Number.isFinite(viewsRaw) ? viewsRaw : null],
-    };
-  }
-
-  function entryItems(entry, feed) {
-    const entryId = entry.entry_id ?? entry.entryId ?? '';
-    const direct = entry.content?.content ?? entry.content?.itemContent;
-    if (direct) {
-      const item = tweetItemData(entryId, direct, feed);
-      return item ? [item] : [];
-    }
-    if (Array.isArray(entry.content?.items)) {
-      const out = [];
-      for (const sub of entry.content.items) {
-        const subId = sub?.entryId ?? sub?.entry_id ?? entryId;
-        const item = tweetItemData(subId, sub?.item?.itemContent ?? sub?.item?.content, feed);
-        if (item) out.push(item);
-      }
-      return out;
-    }
-    return [];
   }
 
   function findInstructions(payload, feed) {
@@ -1607,26 +1388,7 @@ https://github.com/nitotm/efficient-language-detector-js
 
   function readPage(payload, feed) {
     const instructions = findInstructions(payload, feed);
-    if (!Array.isArray(instructions)) return null;
-    let bottom = null;
-    let done = false;
-    let oldest = null;
-    const entries = [];
-    for (const instruction of instructions) {
-      const kind = instruction.__typename ?? instruction.type;
-      if (kind === 'TimelineTerminateTimeline' && /bottom/i.test(instruction.direction)) done = true;
-      const batch = kind === 'TimelineAddEntries' ? instruction.entries
-        : kind === 'TimelineReplaceEntry' ? [instruction.entry] : [];
-      for (const entry of batch ?? []) {
-        if (!entry) continue;
-        if (/^bottom$/i.test(entry.content?.cursor_type ?? entry.content?.cursorType)) bottom = entry.content.value ?? null;
-        for (const item of entryItems(entry, feed)) {
-          oldest = oldest === null ? item.time : Math.min(oldest, item.time);
-          if (item.postId) entries.push(item);
-        }
-      }
-    }
-    return { entries, oldest, bottom, done };
+    return Array.isArray(instructions) ? readInstructions(instructions.filter(Boolean), feed, value => value) : null;
   }
 
   function runProfileReader(pageWindow) {
@@ -3786,8 +3548,7 @@ https://github.com/nitotm/efficient-language-detector-js
       }
       .xpa-native-hidden { display:none !important; }
       .xpa-inline-loader { position:fixed !important; left:0 !important; right:auto !important; bottom:auto !important;
-        top:var(--xpa-loader-top, 0px) !important; width:min(100vw,600px) !important; height:auto !important;
-        max-height:calc(100dvh - var(--xpa-loader-top, 0px)) !important;
+        top:0 !important; width:min(100vw,600px) !important; height:auto !important; max-height:100dvh !important;
         overflow:clip !important; contain:paint; overflow-anchor:none; opacity:0 !important;
         pointer-events:none !important; z-index:-1 !important; }
       .xpa-loader { position:fixed; inset:0 auto auto 0; width:min(100vw,920px); height:100vh;
@@ -4177,7 +3938,6 @@ https://github.com/nitotm/efficient-language-detector-js
     function unmaskInlineTimeline(current) {
       if (!current.inline) return;
       current.timeline.classList.remove('xpa-inline-loader');
-      current.timeline.style.removeProperty('--xpa-loader-top');
       if (current.nativeAriaHidden === null) current.timeline.removeAttribute('aria-hidden');
       else current.timeline.setAttribute('aria-hidden', current.nativeAriaHidden);
       current.timeline.inert = current.nativeInert;
@@ -4201,7 +3961,7 @@ https://github.com/nitotm/efficient-language-detector-js
       return subtab === 'reposts' ? 'reposts' : subtab ? null : 'posts';
     }
 
-    function advanceNativeList(top, height, viewport, waiting, resweep) {
+    function advanceNativeList(top, height, viewport, waiting) {
       const bottom = Math.max(0, height - viewport);
       if (bottom <= 4 || viewport <= 0) return top;
       // Waiting for a page: show X the list end at once. Sweeping a long list row by row took
@@ -4209,40 +3969,12 @@ https://github.com/nitotm/efficient-language-detector-js
       if (waiting) return bottom;
       // Leave an overlap so the virtualizer mounts the rows between pagination points.
       if (top < bottom - 4) return Math.min(bottom, top + Math.max(1, Math.floor(viewport / 2)));
-      if (resweep) return 0;
       return top;
     }
 
     function missingNativeRow(current, name) {
       return current.visible.some(([key, item]) => item.feed === name
         && current.cards.get(key)?.matches('.xpa-awaiting-native:not(.xpa-native-ready):not(.xpa-native-skip)'));
-    }
-
-    function placeInlineTimeline(timeline, offset) {
-      // The list row at `offset` sits at the top of the screen; X's window-based virtualizer then
-      // renders that part, and fetches the next page once the list end reaches the screen bottom.
-      const top = Math.round(-offset) + 'px';
-      if (timeline.style.getPropertyValue('--xpa-loader-top') === top) return;
-      timeline.style.setProperty('--xpa-loader-top', top);
-      pageWindow.dispatchEvent(new pageWindow.Event('scroll'));
-    }
-
-    function scrollInlineTimeline(current, name, timeline, waiting) {
-      const feed = current.feeds[name];
-      const height = Math.max(timeline.scrollHeight, timeline.getBoundingClientRect().height);
-      const viewport = innerHeight;
-      if (feed.inlineSweep?.timeline !== timeline) {
-        feed.inlineSweep = { timeline, height: null };
-        feed.inlineOffset = 0;
-      }
-      const top = feed.inlineOffset ?? 0;
-      const resweep = !waiting && top >= height - viewport - 4 && feed.inlineSweep.height !== height
-        && missingNativeRow(current, name) && height - viewport > 4 && viewport > 0;
-      if (resweep) feed.inlineSweep.height = height;
-      const next = advanceNativeList(top, height, viewport, waiting, resweep);
-      feed.inlineOffset = next;
-      placeInlineTimeline(timeline, next);
-      return next !== top;
     }
 
     function tickInline(current) {
@@ -4268,14 +4000,25 @@ https://github.com/nitotm/efficient-language-detector-js
         onNavigate?.();
       }
       pageWindow.postMessage({ type: 'xplus:read-inline', profile: current.key, session: current.inline }, location.origin);
-      // Pages come from X's own data layer once X Plus has seen that feed's list; only a feed whose
-      // list X hasn't shown yet in this tab falls back to showing X its list.
+      // Page 1 of the feed X's own list shows is read from X's data; X Plus fetches every other page itself,
+      // with X's own query for that feed. Without the query All can't go on, and it says so (see broken)
+      // instead of making X's hidden list load the pages some other way.
       for (const [kind, feed] of needs) {
-        if (feed.noQuery || (!feed.ready && kind === name) || feed.retryAt > Date.now()) continue;
+        if (feed.retryAt > Date.now() || (!feed.ready && kind === name)) continue;
+        if (feed.noQuery) {
+          // The query for posts comes from X's Posts list, and X's list is moved back to Posts below.
+          if (kind === 'posts' && name !== 'posts') feed.noQuery = Date.now();
+          // The page side answers "no query" while it still looks for one, so allow it a few seconds.
+          else if (Date.now() - feed.noQuery > 6000) {
+            broken(current, kind);
+            return;
+          }
+          continue;
+        }
         const cursor = feed.ready ? feed.bottom : null;
         if (feed.requested === (cursor ?? '')) {
-          // No answer from X Plus's page side: use the fallback for this feed.
-          if (!feed.acked && Date.now() - feed.requestedAt > 1500) feed.noQuery = true;
+          // X Plus's page side never answered, so it isn't running on this page.
+          if (!feed.acked && Date.now() - feed.requestedAt > 1500) feed.noQuery = Date.now();
           continue;
         }
         feed.requested = cursor ?? '';
@@ -4284,10 +4027,6 @@ https://github.com/nitotm/efficient-language-detector-js
         pageWindow.postMessage({ type: 'xplus:inline-fetch', session: current.inline, profile: current.key, feed: kind, cursor },
           location.origin);
       }
-      const fallback = needs.filter(([, feed]) => feed.noQuery);
-      const pendingRows = fallback.length ? Object.entries(current.feeds)
-        .filter(([kind, feed]) => feed.sweptThrough !== feed.oldest && missingNativeRow(current, kind)) : [];
-      const target = fallback.find(([kind]) => kind === name) ?? fallback[0] ?? pendingRows.find(([kind]) => kind === name) ?? pendingRows[0];
       // X finishes route changes in the order they load, not the order they were made, so two quick
       // switches can leave its tab on one feed and its list on the other. Wait for X to settle on a
       // feed before moving it again, and correct it if it settled wrong.
@@ -4304,21 +4043,10 @@ https://github.com/nitotm/efficient-language-detector-js
         if ((current.resyncs ?? 0) < 3) return;
       }
       current.unsettledSince = null;
-      if (!target) {
-        // Nothing more is needed from X's own list, so put X back on Posts. Left on Reposts, X would keep
-        // its Reposts list and tab: closing All or pressing Posts would show reposts until X caught up,
-        // and the address would point at Reposts.
-        if (name !== 'posts') showNativeFeed(current, native, 'posts');
-        return;
-      }
-      const [next, feed] = target;
-      if (next === name) {
-        if (feed.ready && !scrollInlineTimeline(current, name, native.timeline, feed.waiting) && !feed.waiting) {
-          feed.sweptThrough = feed.oldest;
-        }
-        return;
-      }
-      showNativeFeed(current, native, next);
+      // All was opened from another of X's tabs: put X's list back on Posts, which is where page 1 of
+      // posts and X's query for the rest come from. Left elsewhere, closing All or pressing Posts would
+      // show the other tab's list until X caught up, and the address would point at it.
+      if (name !== 'posts') showNativeFeed(current, native, 'posts');
     }
 
     // Which feed X's own tabs show as open: 'posts', 'reposts', or 'other'. Null when it can't tell.
@@ -4541,6 +4269,21 @@ https://github.com/nitotm/efficient-language-detector-js
       render(current);
     }
 
+    // All can't get X's query for a feed, usually because X changed something X Plus relies on. It stops
+    // and says so: making X's hidden list load the pages instead used to move the page around unexpectedly.
+    function broken(current, kind) {
+      if (view !== current || current.failed) return;
+      const feed = current.feeds[kind];
+      feed.waiting = false;
+      feed.error = 'no query';
+      current.failed = true;
+      current.broken = kind;
+      console.warn('[X Plus] All tab is broken: no way to load', kind, Object.fromEntries(
+        Object.entries(current.feeds).map(([k, f]) => [k, { ready: f.ready, done: f.done, acked: f.acked, noQuery: !!f.noQuery }])
+      ));
+      render(current);
+    }
+
     function consumePage(current, feedName, page) {
       const feed = current.feeds[feedName];
       if (!feed || !Array.isArray(page.entries)) return;
@@ -4661,7 +4404,7 @@ https://github.com/nitotm/efficient-language-detector-js
             const scrolling = win?.document?.scrollingElement;
             if (scrolling) {
               const vh = win.innerHeight || 800;
-              const nextY = advanceNativeList(win.scrollY, scrolling.scrollHeight, vh, true, false);
+              const nextY = advanceNativeList(win.scrollY, scrolling.scrollHeight, vh, true);
               if (nextY !== win.scrollY) win.scrollTo(0, nextY);
               feed.harvestY = Math.max(feed.harvestY, nextY);
             }
@@ -4681,7 +4424,7 @@ https://github.com/nitotm/efficient-language-detector-js
               if (scrolling) {
                 if (win.scrollY < maxSafe - 4) {
                   const base = win.scrollY > feed.harvestY + vh ? feed.harvestY : win.scrollY;
-                  const nextY = advanceNativeList(base, scrolling.scrollHeight, vh, false, false);
+                  const nextY = advanceNativeList(base, scrolling.scrollHeight, vh, false);
                   win.scrollTo(0, nextY);
                   feed.harvestY = Math.max(feed.harvestY, nextY);
                 } else if (feed.resweptAtHeight !== scrolling.scrollHeight) {
@@ -4932,7 +4675,9 @@ https://github.com/nitotm/efficient-language-detector-js
           .map(([k, f]) => k + ': ' + (f.failDetail || f.diag || f.error || 'timeout'))
           .join(', ')
         : '';
-      const label = current.failed
+      const label = current.broken
+        ? 'All is broken: X Plus can’t load this profile’s ' + current.broken + '. X probably changed something, so X Plus needs an update. X’s own tabs still work.'
+        : current.failed
         ? 'Couldn’t load both timelines in order' + (failInfo ? ' (' + failInfo + ').' : '.')
         : done && !current.rows.size ? 'No posts or reposts to show.'
         : '';
@@ -4964,12 +4709,12 @@ https://github.com/nitotm/efficient-language-detector-js
       if (current.inline) {
         const fromPage = event.source === window || event.source === pageWindow;
         if (fromPage && page.type === 'xplus:inline-query') {
-          current.feeds[page.feed].noQuery = false;
+          current.feeds[page.feed].noQuery = null;
           current.feeds[page.feed].requested = undefined;
         } else if (fromPage && page.type === 'xplus:inline-fetch-status' && page.session === current.inline
           && page.profile === current.key) {
           const feed = current.feeds[page.feed];
-          if (page.status === 'no-query') feed.noQuery = true;
+          if (page.status === 'no-query') feed.noQuery ||= Date.now();
           if (page.status === 'started') feed.acked = true;
           if (page.status === 'error') feed.retryAt = Date.now() + 3000;
           if ((page.status === 'no-query' || page.status === 'error') && feed.requested === (page.cursor ?? '')) {
