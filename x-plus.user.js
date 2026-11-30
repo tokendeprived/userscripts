@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      4.0.43
+// @version      4.0.44
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -2331,6 +2331,9 @@ https://github.com/nitotm/efficient-language-detector-js
           responseType: 'arraybuffer',
           timeout,
           anonymous: true,
+          // Mozilla's model CDN answers 406 to Chrome's User-Agent; a plain one is accepted.
+          headers: new URL(url).hostname === 'firefox-settings-attachments.cdn.mozilla.net'
+            ? { 'User-Agent': 'Mozilla/5.0' } : undefined,
           onprogress: event => onProgress?.(event.loaded || 0, event.total || 0),
           onload: response => response.status >= 200 && response.status < 300 && response.response
             ? resolve(response.response)
