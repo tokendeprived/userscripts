@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      0.5.1
+// @version      0.6.0
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1801,6 +1801,10 @@ https://github.com/nitotm/efficient-language-detector-js
     .xcm-account-row label { gap: 4px; font-size: 12px; white-space: nowrap; }
     .xcm-account-row input[type="checkbox"] { width: 14px; height: 14px; }
     .xcm-count { font-weight: 650; color: var(--ink) !important; }
+    .xp-date { position: relative; display: inline-flex; align-items: center; }
+    .xp-date > button { padding: 0; border: 0; background: none; font: inherit; cursor: pointer; }
+    .xp-date > button:hover { text-decoration: underline; }
+    .xp-date > input { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
     .xcm-paused { padding: 6px 8px; background: var(--accent-bg); border-radius: 8px; }
     .xcm-actions { flex-wrap: wrap; }
     .xcm-panel-button {
@@ -4926,9 +4930,60 @@ https://github.com/nitotm/efficient-language-detector-js
 
   const profileAll = installProfileAll(() => schedule());
 
+  // "Go to date" beside a profile's join date: opens X's Latest search for the profile's posts up to
+  // the picked day. X's profile feed can't start at a date, but its search can.
+  function dateJumpUrl(handle, day) {
+    // until_time takes seconds, so the picked day ends at local midnight (until: would end it in UTC).
+    const [year, month, date] = day.split('-').map(Number);
+    const end = Math.floor(new Date(year, month - 1, date + 1).getTime() / 1000);
+    const query = `from:${handle} until_time:${end} -filter:replies`;
+    return `/search?q=${encodeURIComponent(query)}&src=typed_query&f=live`;
+  }
+
+  function goToDate(day) {
+    const handle = profileRoute(location.pathname)?.[1];
+    if (!handle || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return;
+    const url = dateJumpUrl(handle, day);
+    // The newer X app follows history changes like its own links (no reload, Back returns to the profile).
+    if (uiVariant(pageWindow) !== 'x-web') return location.assign(url);
+    pageWindow.history.pushState(pageWindow.history.state, '', url);
+    pageWindow.dispatchEvent(new PopStateEvent('popstate', { state: pageWindow.history.state }));
+  }
+
+  function mountDateJump() {
+    if (!profileRoute(location.pathname)) return;
+    const main = document.querySelector('main');
+    if (!main || main.querySelector('.xp-date')) return;
+    // Newer X: a calendar icon beside a link to /<handle>/about. Classic X: UserJoinDate.
+    const joined = main.querySelector('[data-testid="UserJoinDate"]')
+      ?? main.querySelector('svg[data-icon="icon-calendar"] ~ a[href$="/about"]')?.parentElement;
+    if (!joined) return;
+    const wrap = make('span', '', 'xp-date');
+    const input = make('input');
+    input.type = 'date';
+    input.tabIndex = -1;
+    input.setAttribute('aria-hidden', 'true');
+    const open = button('Go to date', () => {
+      const now = new Date();
+      input.max = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const since = Date.parse(`1 ${joined.textContent.match(/([A-Za-z]+) (\d{4})/)?.slice(1).join(' ')} UTC`);
+      if (Number.isFinite(since)) input.min = new Date(since).toISOString().slice(0, 10);
+      try {
+        input.showPicker();
+      } catch {
+        const day = prompt('Go to date (YYYY-MM-DD)', input.max);
+        if (day) goToDate(day.trim());
+      }
+    }, joined.querySelector('a, span')?.className ?? '');
+    input.addEventListener('change', () => goToDate(input.value));
+    wrap.append(open, input);
+    joined.after(wrap);
+  }
+
   function scan() {
     pending = false;
     mountLauncher();
+    mountDateJump();
     hideSuggestions();
     imageTranslator?.refresh();
     try {
@@ -5031,7 +5086,7 @@ https://github.com/nitotm/efficient-language-detector-js
   new MutationObserver(records => {
     for (const record of records) {
       const element = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
-      if (element && !element.closest('.xcm-menu, .xcm-trigger, .xcm-dock-window, .xcm-thumbs, .xpa-tab, .xpa-status')) noteChange(element, record.type);
+      if (element && !element.closest('.xcm-menu, .xcm-trigger, .xcm-dock-window, .xcm-thumbs, .xpa-tab, .xpa-status, .xp-date')) noteChange(element, record.type);
     }
   }).observe(document.body, {
     subtree: true, childList: true, characterData: true, attributes: true,
