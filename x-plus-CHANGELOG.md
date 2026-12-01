@@ -17,6 +17,12 @@ than the installed one, so a revert still ships as a new version.
 Each published version gets the commit message `X Plus <version>: <what changed>`
 and a git tag `x-plus-v<version>`.
 
+## 0.8.0 (2026-12-01)
+
+- **One-click unfollow**, on by default: clicking **Following** (on a profile or in a follow list)
+  unfollows straight away. X Plus answers X's "Unfollow @name?" dialog itself, and only when the dialog
+  names the account you clicked. Turn it off with "Unfollow in one click" in the settings panel.
+
 ## 0.7.0 (2026-12-01)
 
 - Go to date now opens a small panel with **From** and **To** days instead of a single date, so it can
