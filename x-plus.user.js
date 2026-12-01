@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      0.8.0
+// @version      0.8.1
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -895,6 +895,26 @@ https://github.com/nitotm/efficient-language-detector-js
       || [...(article?.querySelectorAll(linkCard) ?? [])].find(card => card.querySelector('img[src^="https://"]'));
   }
 
+  // X's own timeline list for a profile's posts or reposts. X marked it with an id (urt:profile:<handle>,
+  // urt:reposts:<handle>) until it dropped those on 2026-12-01; without one, the list is the one whose
+  // React props hold X's timeline query for that feed and profile.
+  function timelineRoot(doc, profile, feed) {
+    const marked = doc.getElementById((feed === 'reposts' ? 'urt:reposts:' : 'urt:profile:') + profile);
+    if (marked) return marked;
+    const operation = feed === 'reposts' ? 'UserRepostsTimeline' : 'UserOriginalsTimeline';
+    for (const list of doc.querySelectorAll('main section ul')) {
+      if (list.closest('#xpa-profile')) continue;
+      const field = Object.keys(list).find(key => key.startsWith('__reactFiber$'));
+      let fiber = field && list[field];
+      for (let depth = 0; fiber && depth < 60; fiber = fiber.return, depth++) {
+        const owner = fiber.memoizedProps?.timeline?.__fragmentOwner;
+        if (owner?.node?.params?.name === operation
+          && String(owner.variables?.screenName ?? '').toLowerCase() === profile) return list.parentElement;
+      }
+    }
+    return null;
+  }
+
   function startNativeTimelineRows(pageWindow) {
     const doc = pageWindow.document;
     const mounts = new Map();
@@ -908,7 +928,7 @@ https://github.com/nitotm/efficient-language-detector-js
       // The list's Relay fragment owner carries X's own timeline query; the same query with a
       // cursor is what X runs for its next page.
       const operation = feed === 'reposts' ? 'UserRepostsTimeline' : 'UserOriginalsTimeline';
-      const list = doc.getElementById((feed === 'reposts' ? 'urt:reposts:' : 'urt:profile:') + profile)?.querySelector('ul');
+      const list = timelineRoot(doc, profile, feed)?.querySelector('ul');
       const field = list && Object.keys(list).find(key => key.startsWith('__reactFiber$'));
       let fiber = field && list[field];
       for (let depth = 0; fiber && depth < 60; fiber = fiber.return, depth++) {
@@ -1035,8 +1055,7 @@ https://github.com/nitotm/efficient-language-detector-js
 
     function findRuntime(profile, feed) {
       if (!/^[a-z0-9_]{1,15}$/.test(profile)) return null;
-      const list = feed === 'reposts' ? 'urt:reposts:' : 'urt:profile:';
-      const sample = doc.getElementById(list + profile)?.querySelector('article');
+      const sample = timelineRoot(doc, profile, feed)?.querySelector('article');
       if (!sample) return null;
       const field = Object.keys(sample).find(key => key.startsWith('__reactFiber$'));
       let fiber = field && sample[field];
