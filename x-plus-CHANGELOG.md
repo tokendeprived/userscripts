@@ -17,6 +17,13 @@ than the installed one, so a revert still ships as a new version.
 Each published version gets the commit message `X Plus <version>: <what changed>`
 and a git tag `x-plus-v<version>`.
 
+## 0.8.1 (2026-12-01)
+
+- Fixes All after X's update today. X removed the markers X Plus used to find a profile's timeline, so
+  All could only show copies of posts: opening a post reloaded the whole page, the buttons only opened
+  the post, and X's list was switched to Reposts and back. All now finds the timeline through X's own
+  data when the markers are missing, and shows X's real posts again.
+
 ## 0.8.0 (2026-12-01)
 
 - **One-click unfollow**, on by default: clicking **Following** (on a profile or in a follow list)
