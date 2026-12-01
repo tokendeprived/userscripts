@@ -17,6 +17,18 @@ than the installed one, so a revert still ships as a new version.
 Each published version gets the commit message `X Plus <version>: <what changed>`
 and a git tag `x-plus-v<version>`.
 
+## 0.9.0 (2026-12-01)
+
+- **Block ads in timelines**, on by default: hides promoted posts on Home and other timelines across both X's
+  new layout and Classic X, collapsing their virtualized slots cleanly without leaving blank gaps. Turn it off
+  with "Block ads in timelines" in the settings panel.
+- **Built-in debug log** ("Copy debug log" in the settings panel, or `Alt+Shift+X` anywhere on X): records recent
+  errors, freezes (long tasks), crash screens, route changes, and All-tab state in memory with no network calls
+  and no tweet text, so breakages can be diagnosed from one paste.
+- **Navigation stability fixes**: cleans up parked All rows when leaving a post for Home or other pages (instead
+  of keeping hidden React roots mounted), caps the parked observer's lifetime, ignores parked panels in the row
+  runtime, and widens the React chunk lookup window so All still finds X's live rows after browsing Home first.
+
 ## 0.8.2 (2026-12-01)
 
 - X Plus no longer looks for the page markers X removed in 0.8.1's update at all, only for X's own data,
