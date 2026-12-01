@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      0.8.1
+// @version      0.8.2
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -741,13 +741,12 @@ https://github.com/nitotm/efficient-language-detector-js
   }
 
   // X serves two different web apps and which one loads varies by session. The newer one runs from
-  // x-web chunks and keeps its timeline in Relay under urt: ids; the older one runs from
+  // x-web chunks and keeps its timeline in Relay; the older one runs from
   // responsive-web chunks with #react-root and no Relay timeline. Only the newer one is supported:
   // the older one keeps the iframe route and cannot read timelines in order from the page.
   function uiVariant(pageWindow) {
     const doc = pageWindow?.document;
     if (!doc) return 'unknown';
-    if (doc.querySelector('[id^="urt:profile:"], [id^="urt:reposts:"]')) return 'x-web';
     const names = pageWindow.performance?.getEntriesByType?.('resource')?.map(entry => entry.name) ?? [];
     if (names.some(name => name.includes('/x-web/x-web/entry-client'))) return 'x-web';
     if (doc.getElementById('react-root') || names.some(name => name.includes('/responsive-web/client-web/'))) return 'legacy';
@@ -895,12 +894,10 @@ https://github.com/nitotm/efficient-language-detector-js
       || [...(article?.querySelectorAll(linkCard) ?? [])].find(card => card.querySelector('img[src^="https://"]'));
   }
 
-  // X's own timeline list for a profile's posts or reposts. X marked it with an id (urt:profile:<handle>,
-  // urt:reposts:<handle>) until it dropped those on 2026-12-01; without one, the list is the one whose
-  // React props hold X's timeline query for that feed and profile.
+  // X's own timeline list for a profile's posts or reposts: the list whose React props hold X's timeline
+  // query for that feed and profile. X dropped the ids it used to put on these lists (urt:profile:<handle>)
+  // on 2026-12-01, so markers like that are not relied on.
   function timelineRoot(doc, profile, feed) {
-    const marked = doc.getElementById((feed === 'reposts' ? 'urt:reposts:' : 'urt:profile:') + profile);
-    if (marked) return marked;
     const operation = feed === 'reposts' ? 'UserRepostsTimeline' : 'UserOriginalsTimeline';
     for (const list of doc.querySelectorAll('main section ul')) {
       if (list.closest('#xpa-profile')) continue;
@@ -1334,8 +1331,7 @@ https://github.com/nitotm/efficient-language-detector-js
 
   function readRelayFeed(doc, feed, screenName, seenCursors) {
     const operation = feed === 'posts' ? 'UserOriginalsTimeline' : 'UserRepostsTimeline';
-    const start = doc?.querySelector?.('[id^="urt:profile:"], [id^="urt:reposts:"]')
-      || doc?.querySelector?.('article:not(#xpa-profile article), main') || doc?.body;
+    const start = doc?.querySelector?.('article:not(#xpa-profile article), main') || doc?.body;
     if (!start) return [];
     const fiberKey = Object.keys(start).find(k => k.startsWith('__reactFiber'));
     if (!fiberKey) return [];
@@ -3839,9 +3835,7 @@ https://github.com/nitotm/efficient-language-detector-js
         const firstTab = [...list.querySelectorAll('[role="tab"]')].find(node => node !== tab && !node.classList.contains('xpa-tab'));
         const first = singleTabWrapper(firstTab, list);
         const container = list.closest('[data-testid="primaryColumn"]') ?? list.closest('main');
-        const timeline = [...(container?.querySelectorAll('[id^="urt:"]') ?? [])]
-            .find(el => !el.closest('#xpa-profile'))?.closest('section:not(#xpa-profile)')
-          ?? [...(container?.querySelectorAll('article') ?? [])]
+        const timeline = [...(container?.querySelectorAll('article') ?? [])]
             .find(el => !el.closest('#xpa-profile'))?.closest('section:not(#xpa-profile)')
           ?? [...(container?.querySelectorAll('section:not(#xpa-profile)') ?? [])].find(s => !s.contains(list));
         if (first) return { handle: route[1], key: route[1].toLowerCase(), subtab: route[2], list, first, timeline };
