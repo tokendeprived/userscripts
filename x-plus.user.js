@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      0.7.0
+// @version      0.8.0
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -2770,6 +2770,17 @@ https://github.com/nitotm/efficient-language-detector-js
     suggestions.append(suggestionsInput, document.createTextNode('Hide "You might like" and "Who to follow"'));
     panel.append(suggestions);
 
+    const unfollow = make('label');
+    const unfollowInput = make('input');
+    unfollowInput.type = 'checkbox';
+    unfollowInput.checked = settings.oneClickUnfollow !== false;
+    unfollowInput.onchange = () => {
+      settings.oneClickUnfollow = unfollowInput.checked;
+      GM_setValue(KEY, settings);
+    };
+    unfollow.append(unfollowInput, document.createTextNode('Unfollow in one click (skip "Unfollow @…?")'));
+    panel.append(unfollow);
+
     if (profileAll) {
       const allTab = make('label');
       const allTabInput = make('input');
@@ -5093,6 +5104,45 @@ https://github.com/nitotm/efficient-language-detector-js
   document.addEventListener('click', event => {
     if (!event.target.closest?.('.xcm-menu, .xcm-trigger')) close();
   });
+
+  // One-click unfollow: X asks "Unfollow @name?" after every Following button. With this on, X Plus
+  // presses that dialog's Unfollow itself. The newer X has no test ids there, so the dialog must name
+  // the account clicked and hold exactly two buttons (Cancel, then Unfollow); Classic X marks its confirm button.
+  let unfollowing = null;
+  const unfollowWatch = new MutationObserver(() => confirmUnfollow());
+
+  function stopUnfollow() {
+    unfollowing = null;
+    unfollowWatch.disconnect();
+  }
+
+  function confirmUnfollow() {
+    if (!unfollowing) return;
+    if (performance.now() > unfollowing.until) return stopUnfollow();
+    let confirm = document.querySelector('[data-testid="confirmationSheetConfirm"]');
+    if (!confirm && unfollowing.handle) {
+      const dialog = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')].find(node => {
+        const title = document.getElementById(node.getAttribute('aria-labelledby') ?? '') ?? node;
+        return new RegExp(`@${unfollowing.handle}\\b`, 'i').test(title.textContent);
+      });
+      const choices = dialog ? [...dialog.querySelectorAll('button')].filter(node => !node.hidden && node.textContent.trim()) : [];
+      if (choices.length === 2) confirm = choices[1];
+    }
+    if (!confirm) return;
+    stopUnfollow();
+    confirm.click();
+  }
+
+  document.addEventListener('click', event => {
+    if (settings.oneClickUnfollow === false) return;
+    const control = event.target.closest?.('button[aria-label^="Unfollow @"], [data-testid$="-unfollow"]');
+    if (!control) return;
+    unfollowing = { handle: control.getAttribute('aria-label')?.match(/^Unfollow @(\w{1,15})$/)?.[1] ?? null, until: performance.now() + 3000 };
+    const current = unfollowing;
+    unfollowWatch.observe(document.body, { childList: true, subtree: true });
+    setTimeout(confirmUnfollow);
+    setTimeout(() => unfollowing === current && stopUnfollow(), 3000);
+  }, true);
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
     if (menu) close(true);
