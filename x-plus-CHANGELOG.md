@@ -17,6 +17,11 @@ than the installed one, so a revert still ships as a new version.
 Each published version gets the commit message `X Plus <version>: <what changed>`
 and a git tag `x-plus-v<version>`.
 
+## 0.8.2 (2026-12-01)
+
+- X Plus no longer looks for the page markers X removed in 0.8.1's update at all, only for X's own data,
+  so it no longer depends on markers that X can drop again. No change in what you see.
+
 ## 0.8.1 (2026-12-01)
 
 - Fixes All after X's update today. X removed the markers X Plus used to find a profile's timeline, so
