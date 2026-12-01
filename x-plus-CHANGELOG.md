@@ -17,6 +17,12 @@ than the installed one, so a revert still ships as a new version.
 Each published version gets the commit message `X Plus <version>: <what changed>`
 and a git tag `x-plus-v<version>`.
 
+## 0.7.0 (2026-12-01)
+
+- Go to date now opens a small panel with **From** and **To** days instead of a single date, so it can
+  show posts after a day, before a day, or between two days. Results are newest first, as X's search
+  can't sort oldest first.
+
 ## 0.6.0 (2026-12-01)
 
 - **Go to date** on profiles, beside "Joined …". Pick a day and X's Latest search opens on that
