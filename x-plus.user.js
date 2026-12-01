@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      0.8.2
-// @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
+// @version      0.9.0
+// @description  Fixes and tweaks for X: compact media for chosen accounts, ad blocker, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_getValue
@@ -769,7 +769,7 @@ https://github.com/nitotm/efficient-language-detector-js
 
   function timelineBundleCandidates(pageWindow) {
     return [...new Set(pageWindow?.performance?.getEntriesByType?.('resource')?.map(entry => entry.name) ?? [])]
-      .filter(name => timelineAsset.test(name)).slice(0, 12);
+      .filter(name => timelineAsset.test(name)).slice(0, 40);
   }
 
   // The bundler wraps each CommonJS module (React and ReactDOM among them) in a lazy getter shaped like
@@ -1161,7 +1161,8 @@ https://github.com/nitotm/efficient-language-detector-js
         fetching.clear();
         profile = key;
       }
-      if (!key || !doc.getElementById('xpa-profile')) return;
+      const panel = doc.getElementById('xpa-profile');
+      if (!key || !panel || panel.closest('#xpa-parked')) return;
       const url = nativeTimelineBundle();
       if (!url) return;
       const feed = route[2] === 'reposts' ? 'reposts' : !route[2] ? 'posts' : null;
@@ -1613,6 +1614,20 @@ https://github.com/nitotm/efficient-language-detector-js
 
   GM_addStyle(`
     .xcm-hidden { display: none !important; }
+    /* X's virtualized timeline ignores 0px row heights, so collapsing an ad's inner wrapper to 1px
+       lets X's ResizeObserver close the gap cleanly without leaving a blank post-sized hole. */
+    .xcm-ad-collapsed {
+      height: 1px !important; min-height: 0 !important; max-height: 1px !important;
+      overflow: hidden !important; padding: 0 !important; margin: 0 !important;
+      border: 0 !important; opacity: 0 !important; pointer-events: none !important;
+    }
+    .xcm-toast {
+      position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 2147483647;
+      padding: 8px 14px; border-radius: 999px; background: #1d9bf0; color: #fff;
+      font: 600 13px / 1.3 system-ui, sans-serif; box-shadow: 0 4px 16px #0005; pointer-events: none;
+    }
+    .xcm-diag-bar { display: flex; justify-content: flex-end; padding-top: 2px; }
+    .xcm-diag-bar .xcm-panel-button { font-size: 12px; opacity: .82; }
     /* The thumbnail floats into the post's top-right corner: the name row and text sit beside it
        (so the header buttons end left of it) and longer text flows underneath. */
     .xcm-layout { display: flow-root !important; }
@@ -1893,9 +1908,11 @@ https://github.com/nitotm/efficient-language-detector-js
   }
 
   function posts() {
-    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post => !post.closest('.xpa-inline-loader') && !post.parentElement?.closest(POST)));
+    const visiblePosts = new Set([...document.querySelectorAll(POST)].filter(post =>
+      !post.closest('.xpa-inline-loader, [data-xcm-ad]') && !post.parentElement?.closest(POST)));
     for (const cell of document.querySelectorAll('[data-testid="cellInnerDiv"]')) {
-      if (!cell.closest('.xpa-inline-loader') && !cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
+      if (!cell.closest('.xpa-inline-loader') && !cell.hasAttribute('data-xcm-ad')
+        && !cell.closest(POST) && !cell.querySelector(POST)) visiblePosts.add(cell);
     }
     return visiblePosts;
   }
@@ -2773,6 +2790,18 @@ https://github.com/nitotm/efficient-language-detector-js
       panel.append(translate);
     }
 
+    const ads = make('label');
+    const adsInput = make('input');
+    adsInput.type = 'checkbox';
+    adsInput.checked = settings.hideAds !== false;
+    adsInput.onchange = () => {
+      settings.hideAds = adsInput.checked;
+      GM_setValue(KEY, settings);
+      schedule();
+    };
+    ads.append(adsInput, document.createTextNode('Block ads in timelines'));
+    panel.append(ads);
+
     const suggestions = make('label');
     const suggestionsInput = make('input');
     suggestionsInput.type = 'checkbox';
@@ -2852,7 +2881,16 @@ https://github.com/nitotm/efficient-language-detector-js
         rows.append(row);
       }
     }
-    panel.append(count, form, rows);
+    const diagBar = make('div', '', 'xcm-diag-bar');
+    const copyDiag = button('Copy debug log', () => {
+      copyDebugLog().then(ok => {
+        copyDiag.textContent = ok ? 'Copied debug log' : 'Copy failed (see console)';
+        setTimeout(() => { if (copyDiag.isConnected) copyDiag.textContent = 'Copy debug log'; }, 2200);
+      });
+    });
+    copyDiag.title = 'Copy recent X Plus errors, freezes and route events (Alt+Shift+X)';
+    diagBar.append(copyDiag);
+    panel.append(count, form, rows, diagBar);
     rows.scrollTop = listScrollTop;
     show();
   }
@@ -3475,6 +3513,191 @@ https://github.com/nitotm/efficient-language-detector-js
     markBar(next);
   }
 
+  // Lightweight in-memory diagnostic recorder (zero network, no tweet text or account handles).
+  // Press Alt+Shift+X or click "Copy debug log" in the X Plus panel to copy a JSON report.
+  const VERSION = '0.9.0';
+  const diagEvents = [];
+  let lastDiagRoute = '';
+  let lastCrashRoute = '';
+
+  function logDiag(type, detail = {}) {
+    diagEvents.push({ t: Math.round(performance.now()), route: location.pathname + location.hash, type, ...detail });
+    if (diagEvents.length > 100) diagEvents.shift();
+  }
+
+  function formatDiagError(err) {
+    if (!err) return 'unknown';
+    const msg = String(err.message ?? err).slice(0, 240);
+    const stack = typeof err.stack === 'string'
+      ? err.stack.split('\n').slice(0, 4).map(s => s.trim().slice(0, 140)).join(' | ')
+      : undefined;
+    return stack ? { msg, stack } : { msg };
+  }
+
+  window.addEventListener('error', event => {
+    logDiag('error', {
+      msg: String(event.message || event.error?.message || 'error').slice(0, 240),
+      src: event.filename ? event.filename.split('/').pop().slice(0, 80) : undefined,
+      loc: event.lineno ? event.lineno + ':' + event.colno : undefined,
+      stack: typeof event.error?.stack === 'string'
+        ? event.error.stack.split('\n').slice(0, 4).map(s => s.trim().slice(0, 140)).join(' | ') : undefined,
+    });
+  });
+  window.addEventListener('unhandledrejection', event => {
+    logDiag('rejection', formatDiagError(event.reason));
+  });
+  if (typeof console?.error === 'function') {
+    const origConsoleError = console.error;
+    console.error = function (...args) {
+      try {
+        const text = args.map(a => (a instanceof Error ? a.message : typeof a === 'string' ? a : String(a))).join(' ').slice(0, 260);
+        if (text) logDiag('console-error', { msg: text });
+      } catch {}
+      return origConsoleError.apply(this, args);
+    };
+  }
+  try {
+    if (typeof PerformanceObserver === 'function' && PerformanceObserver.supportedEntryTypes?.includes('longtask')) {
+      new PerformanceObserver(list => {
+        for (const entry of list.getEntries()) {
+          if (entry.duration >= 150) logDiag('longtask', { ms: Math.round(entry.duration) });
+        }
+      }).observe({ entryTypes: ['longtask'] });
+    }
+  } catch {}
+
+  function buildDebugReport() {
+    const allPanel = document.getElementById('xpa-profile');
+    const main = document.querySelector('main');
+    const mainText = main?.textContent?.slice(0, 400) || '';
+    return {
+      version: VERSION,
+      mode: typeof xplusExtensionBuild !== 'undefined' ? 'extension' : 'userscript',
+      ui: uiVariant(pageWindow),
+      route: location.pathname + location.hash,
+      settings: {
+        paused: !!settings.paused,
+        flags: settings.flags !== false,
+        imageTranslate: settings.imageTranslate !== false,
+        hideAds: settings.hideAds !== false,
+        hideSuggestions: settings.hideSuggestions === true,
+        oneClickUnfollow: settings.oneClickUnfollow !== false,
+        defaultProfileAll: settings.defaultProfileAll === true,
+        accountsCount: Object.keys(settings.accounts).length,
+      },
+      dom: {
+        hasAllPanel: !!allPanel,
+        allInParked: !!allPanel?.closest('#xpa-parked'),
+        hasParkedHolder: !!document.getElementById('xpa-parked'),
+        allRows: allPanel ? allPanel.querySelectorAll('.xpa-entries > li').length : 0,
+        allReady: allPanel ? allPanel.querySelectorAll('.xpa-native-ready').length : 0,
+        allSkip: allPanel ? allPanel.querySelectorAll('.xpa-native-skip').length : 0,
+        allStatus: allPanel?.querySelector('[role="status"]')?.textContent || '',
+        nativeBundle: !!nativeTimelineBundle(),
+        mainArticles: main ? main.querySelectorAll('article').length : 0,
+        hiddenAds: document.querySelectorAll('[data-xcm-ad]').length,
+        hasCrashText: /something went wrong|try reloading/i.test(mainText),
+      },
+      nativeDebug: Array.isArray(pageWindow.__xplusDebug) ? pageWindow.__xplusDebug.slice(-20) : [],
+      events: diagEvents.slice(-100),
+    };
+  }
+
+  function showToast(text) {
+    document.querySelector('.xcm-toast')?.remove();
+    const toast = make('div', text, 'xcm-toast');
+    toast.setAttribute('role', 'status');
+    document.body.append(toast);
+    setTimeout(() => toast.remove(), 2200);
+  }
+
+  async function copyDebugLog() {
+    const json = JSON.stringify(buildDebugReport(), null, 2);
+    try {
+      await navigator.clipboard.writeText(json);
+      return true;
+    } catch {
+      try {
+        const area = make('textarea');
+        area.value = json;
+        area.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+        document.body.append(area);
+        area.select();
+        const ok = document.execCommand('copy');
+        area.remove();
+        if (ok) return true;
+      } catch {}
+    }
+    console.info('[X Plus debug report]\n' + json);
+    return false;
+  }
+
+  try { pageWindow.__xplusReport = buildDebugReport; } catch {}
+  logDiag('init', { version: VERSION, ui: uiVariant(pageWindow) });
+
+  const AD_LABEL = /^(?:Ad|Promoted)$/i;
+
+  function isAdRow(row) {
+    if (!row || row.closest('.xcm-menu, #xpa-profile')) return false;
+    // 1. x-web React fiber: promoted entries carry entry_id "promoted-..." in every language.
+    const fiberKey = Object.keys(row).find(key => key.startsWith('__reactFiber$'));
+    let fiber = fiberKey && row[fiberKey];
+    for (let depth = 0; fiber && depth < 25; fiber = fiber.return, depth++) {
+      const props = fiber.memoizedProps;
+      const item = props?.item;
+      const entryId = item?.entry_id ?? item?.entryId ?? props?.entryId;
+      if (typeof entryId === 'string') {
+        if (/^promoted-/i.test(entryId)) return true;
+        if (item?.content?.promotedMetadata || item?.content?.promoted_metadata) return true;
+        break;
+      }
+    }
+    // 2. Classic X explicit promoted container.
+    if (row.querySelector('[data-testid="placementTracking"]')) return true;
+    // 3. DOM fallback (works in extension isolated world): "Ad"/"Promoted" badge directly beside
+    //    the post's More menu button, never inside post text or quoted posts.
+    const article = row.querySelector('article');
+    if (!article) return false;
+    const more = [...article.querySelectorAll('button[aria-label="More"][aria-haspopup="menu"], [data-testid="caret"]')]
+      .find(node => belongsTo(node, article));
+    const header = more?.parentElement;
+    if (header) {
+      for (const el of header.querySelectorAll('a, span')) {
+        if (el.children.length === 0 && AD_LABEL.test(el.textContent.trim())) return true;
+      }
+    }
+    return false;
+  }
+
+  function restoreAdRow(row) {
+    for (const child of row.children) child.classList.remove('xcm-ad-collapsed');
+    delete row.dataset.xcmAd;
+    row.removeAttribute('aria-hidden');
+    row.inert = false;
+  }
+
+  function hideAds() {
+    const enabled = settings.hideAds !== false;
+    const ads = new Set();
+    if (enabled) {
+      for (const row of document.querySelectorAll('main li, [data-testid="cellInnerDiv"]')) {
+        if (isAdRow(row)) ads.add(row);
+      }
+    }
+    // Restore rows when disabled OR when X's virtualizer recycles an ad's <li> for a normal post.
+    for (const row of document.querySelectorAll('[data-xcm-ad]')) {
+      if (!ads.has(row)) restoreAdRow(row);
+    }
+    for (const row of ads) {
+      for (const child of row.children) child.classList.add('xcm-ad-collapsed');
+      if (row.dataset.xcmAd !== '1') {
+        row.dataset.xcmAd = '1';
+        row.setAttribute('aria-hidden', 'true');
+        row.inert = true;
+      }
+    }
+  }
+
   const SUGGESTION_HEADING = 'h1, h2, h3, h4, h5, h6, [role="heading"]';
   const SUGGESTION_NAME = /^(?:Who to follow|You might like|Suggested)$/i;
   const SUGGESTION_REGION = '[aria-label="Who to follow" i], [aria-label="You might like" i], '
@@ -3894,10 +4117,14 @@ https://github.com/nitotm/efficient-language-detector-js
 
     function dropParked() {
       if (!parked) return;
+      logDiag('all-drop-parked', { profile: parked.key });
       parked.keeper?.disconnect();
+      clearTimeout(parked.keeperTimer);
       parked.timeline.classList.remove('xpa-native-hidden');
       unmaskInlineTimeline(parked);
       parked.panel.remove();
+      const holder = document.getElementById('xpa-parked');
+      if (holder && !holder.children.length) holder.remove();
       parked = null;
     }
 
@@ -3917,8 +4144,10 @@ https://github.com/nitotm/efficient-language-detector-js
         // until X takes the profile off the page (no flash of X's own list), then the rows wait
         // aside, still drawn.
         parked = current;
-        const keepAside = () => {
-          if (parked !== current || current.panel.isConnected && current.panel.parentElement?.id !== 'xpa-parked'
+        logDiag('all-park', { profile: current.key, rows: current.rows.size });
+        const keepAside = (force = false) => {
+          if (parked !== current) return;
+          if (!force && current.panel.isConnected && current.panel.parentElement?.id !== 'xpa-parked'
             && current.timeline.isConnected) return;
           let holder = document.getElementById('xpa-parked');
           if (!holder) {
@@ -3932,12 +4161,15 @@ https://github.com/nitotm/efficient-language-detector-js
           if (current.panel.parentElement !== holder) holder.append(current.panel);
           current.keeper?.disconnect();
           current.keeper = null;
+          clearTimeout(current.keeperTimer);
         };
         // Runs before the page side's next check, which would end rows taken off the page.
-        current.keeper = new MutationObserver(keepAside);
+        current.keeper = new MutationObserver(() => keepAside(false));
         current.keeper.observe(document.documentElement, { childList: true, subtree: true });
+        current.keeperTimer = setTimeout(() => keepAside(true), 4000);
         return;
       }
+      logDiag('all-close', { profile: current.key, failed: current.failed });
       current.timeline.classList.remove('xpa-native-hidden');
       unmaskInlineTimeline(current);
       current.panel.remove();
@@ -3946,8 +4178,10 @@ https://github.com/nitotm/efficient-language-detector-js
 
     function resume(current, native, snapshot) {
       view = current;
+      logDiag('all-resume', { profile: current.key, rows: current.rows.size });
       current.keeper?.disconnect();
       current.keeper = null;
+      clearTimeout(current.keeperTimer);
       current.restore = { snapshot, until: Date.now() + 30000 };
       if (current.timeline !== native.timeline) current.timeline.classList.remove('xpa-native-hidden');
       maskInlineTimeline(current, native.timeline);
@@ -4127,6 +4361,7 @@ https://github.com/nitotm/efficient-language-detector-js
     // Moves X's own (hidden) list to another feed without a new history entry, the way X's router
     // would on Back, so X loads that feed's pages.
     function showNativeFeed(current, native, name) {
+      logDiag('all-detour', { profile: current.key, to: name });
       const state = history.state;
       current.switching = { previous: native.timeline, at: Date.now(), y: scrollY };
       history.replaceState(state, '', current.feeds[name].url.pathname + hash);
@@ -4325,6 +4560,7 @@ https://github.com/nitotm/efficient-language-detector-js
       feed.error = reason;
       feed.failDetail = [reason === 'timeout' ? '' : reason, detail].filter(Boolean).join('; ');
       current.failed = true;
+      logDiag('all-failed', { profile: current.key, inline: !!current.inline, detail: feed.failDetail });
       console.warn('[X Plus] All tab failed:', Object.fromEntries(
         Object.entries(current.feeds).map(([k, f]) => [k, {
           ready: f.ready, done: f.done, readerInit: f.readerInit,
@@ -4564,6 +4800,7 @@ https://github.com/nitotm/efficient-language-detector-js
       current.timeline.before(panel);
       // Names the page build and whether rows can be X's own, so a report of missing buttons says why.
       console.info('[X Plus] All tab on', uiVariant(pageWindow), nativeTimelineBundle() ? 'live rows' : 'copied rows');
+      logDiag('all-open', { profile: current.key, inline, bundle: !!nativeTimelineBundle() });
       current.timeline.classList.add('xpa-native-hidden');
 
       if (nativePosts?.key !== current.key) {
@@ -4865,7 +5102,7 @@ https://github.com/nitotm/efficient-language-detector-js
           const toPost = /\/status\/\d+/.test(location.pathname);
           if (view && !savedFeed && toPost) savePosition(view, false);
           closeView(toPost && !!view && savedFeed?.profile === view.key);
-          if (current && parked?.key !== current.key) dropParked();
+          if (!toPost && (!current || parked?.key !== current.key)) dropParked();
           tabRoot?.remove();
           nav = tab = tabRoot = null;
           markList(null);
@@ -5038,8 +5275,21 @@ https://github.com/nitotm/efficient-language-detector-js
 
   function scan() {
     pending = false;
+    const here = location.pathname + location.hash;
+    if (here !== lastDiagRoute) {
+      lastDiagRoute = here;
+      logDiag('route');
+    }
+    if (here !== lastCrashRoute) {
+      const mainText = document.querySelector('main')?.textContent?.slice(0, 300) || '';
+      if (/something went wrong|try reloading/i.test(mainText)) {
+        lastCrashRoute = here;
+        logDiag('crash-ui', { text: mainText.replace(/\s+/g, ' ').trim().slice(0, 140) });
+      }
+    }
     mountLauncher();
     mountDateJump();
+    hideAds();
     hideSuggestions();
     imageTranslator?.refresh();
     try {
@@ -5157,6 +5407,11 @@ https://github.com/nitotm/efficient-language-detector-js
     setTimeout(() => unfollowing === current && stopUnfollow(), 3000);
   }, true);
   document.addEventListener('keydown', event => {
+    if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'x') {
+      event.preventDefault();
+      copyDebugLog().then(ok => showToast(ok ? 'X Plus debug log copied' : 'Debug log printed to console'));
+      return;
+    }
     if (event.key !== 'Escape') return;
     if (menu) close(true);
     else if (activeDockControl) {
