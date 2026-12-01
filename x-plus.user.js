@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Plus
 // @namespace    local.x.selective-media
-// @version      0.6.0
+// @version      0.7.0
 // @description  Fixes and tweaks for X: compact media for chosen accounts, profile All tab, and color flags and emoji.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1804,7 +1804,10 @@ https://github.com/nitotm/efficient-language-detector-js
     .xp-date { position: relative; display: inline-flex; align-items: center; }
     .xp-date > button { padding: 0; border: 0; background: none; font: inherit; cursor: pointer; }
     .xp-date > button:hover { text-decoration: underline; }
-    .xp-date > input { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
+    .xp-date-field > span { width: 3em; }
+    .xp-date-field > input { flex: 1; min-height: 30px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper-2); color: var(--ink); font: inherit; }
+    .xp-date-note { max-width: 15em; font-size: 12px; opacity: .75; }
+    .xcm-panel-button:disabled { opacity: .5; cursor: default; }
     .xcm-paused { padding: 6px 8px; background: var(--accent-bg); border-radius: 8px; }
     .xcm-actions { flex-wrap: wrap; }
     .xcm-panel-button {
@@ -4930,24 +4933,66 @@ https://github.com/nitotm/efficient-language-detector-js
 
   const profileAll = installProfileAll(() => schedule());
 
-  // "Go to date" beside a profile's join date: opens X's Latest search for the profile's posts up to
-  // the picked day. X's profile feed can't start at a date, but its search can.
-  function dateJumpUrl(handle, day) {
-    // until_time takes seconds, so the picked day ends at local midnight (until: would end it in UTC).
+  // "Go to date" beside a profile's join date: a From and a To day open X's Latest search for the
+  // profile's posts in that range. X's profile feed can't start at a date, but its search can.
+  // since_time/until_time take seconds, so days start and end at local midnight (since:/until: use UTC).
+  const localDay = date => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  const dayStart = (day, offset = 0) => {
     const [year, month, date] = day.split('-').map(Number);
-    const end = Math.floor(new Date(year, month - 1, date + 1).getTime() / 1000);
-    const query = `from:${handle} until_time:${end} -filter:replies`;
-    return `/search?q=${encodeURIComponent(query)}&src=typed_query&f=live`;
+    return Math.floor(new Date(year, month - 1, date + offset).getTime() / 1000);
+  };
+
+  function dateJumpUrl(handle, from, to) {
+    const query = [`from:${handle}`, from && `since_time:${dayStart(from)}`, to && `until_time:${dayStart(to, 1)}`, '-filter:replies'];
+    return `/search?q=${encodeURIComponent(query.filter(Boolean).join(' '))}&src=typed_query&f=live`;
   }
 
-  function goToDate(day) {
+  function goToDate(from, to) {
     const handle = profileRoute(location.pathname)?.[1];
-    if (!handle || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return;
-    const url = dateJumpUrl(handle, day);
+    const day = /^\d{4}-\d{2}-\d{2}$/;
+    if (!handle || (from && !day.test(from)) || (to && !day.test(to)) || (!from && !to)) return;
+    const url = dateJumpUrl(handle, from, to);
     // The newer X app follows history changes like its own links (no reload, Back returns to the profile).
     if (uiVariant(pageWindow) !== 'x-web') return location.assign(url);
     pageWindow.history.pushState(pageWindow.history.state, '', url);
     pageWindow.dispatchEvent(new PopStateEvent('popstate', { state: pageWindow.history.state }));
+  }
+
+  function dateJumpPanel(anchor, joined) {
+    const panel = popup(anchor, 'Go to date');
+    const since = Date.parse(`1 ${joined.textContent.match(/([A-Za-z]+) (\d{4})/)?.slice(1).join(' ')} UTC`);
+    const fields = ['From', 'To'].map(name => {
+      const row = make('label', '', 'xp-date-field');
+      const input = make('input');
+      input.type = 'date';
+      input.max = localDay(new Date());
+      if (Number.isFinite(since)) input.min = new Date(since).toISOString().slice(0, 10);
+      row.append(make('span', name), input);
+      panel.append(row);
+      return input;
+    });
+    const [from, to] = fields;
+    const go = button('Go', () => {
+      if (!from.value && !to.value) return from.focus();
+      close();
+      goToDate(from.value, to.value);
+    }, 'xcm-panel-button xcm-primary');
+    const note = make('p', 'Newest first. Leave From empty for everything up to To, or To empty for everything since From.', 'xp-date-note');
+    const sync = () => {
+      to.min = from.value || from.min;
+      from.max = to.value || to.max;
+      go.disabled = !from.value && !to.value;
+    };
+    for (const input of fields) {
+      input.addEventListener('input', sync);
+      input.addEventListener('keydown', event => {
+        if (event.key === 'Enter') go.click();
+      });
+    }
+    sync();
+    panel.append(note, go);
+    show();
+    from.focus({ preventScroll: true });
   }
 
   function mountDateJump() {
@@ -4959,24 +5004,11 @@ https://github.com/nitotm/efficient-language-detector-js
       ?? main.querySelector('svg[data-icon="icon-calendar"] ~ a[href$="/about"]')?.parentElement;
     if (!joined) return;
     const wrap = make('span', '', 'xp-date');
-    const input = make('input');
-    input.type = 'date';
-    input.tabIndex = -1;
-    input.setAttribute('aria-hidden', 'true');
-    const open = button('Go to date', () => {
-      const now = new Date();
-      input.max = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      const since = Date.parse(`1 ${joined.textContent.match(/([A-Za-z]+) (\d{4})/)?.slice(1).join(' ')} UTC`);
-      if (Number.isFinite(since)) input.min = new Date(since).toISOString().slice(0, 10);
-      try {
-        input.showPicker();
-      } catch {
-        const day = prompt('Go to date (YYYY-MM-DD)', input.max);
-        if (day) goToDate(day.trim());
-      }
-    }, joined.querySelector('a, span')?.className ?? '');
-    input.addEventListener('change', () => goToDate(input.value));
-    wrap.append(open, input);
+    const open = button('Go to date', node => (menuAnchor === node ? close(true) : dateJumpPanel(node, joined)),
+      joined.querySelector('a, span')?.className ?? '');
+    open.setAttribute('aria-haspopup', 'dialog');
+    open.setAttribute('aria-expanded', 'false');
+    wrap.append(open);
     joined.after(wrap);
   }
 
