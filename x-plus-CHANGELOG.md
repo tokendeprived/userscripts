@@ -17,6 +17,13 @@ than the installed one, so a revert still ships as a new version.
 Each published version gets the commit message `X Plus <version>: <what changed>`
 and a git tag `x-plus-v<version>`.
 
+## 0.6.0 (2026-12-01)
+
+- **Go to date** on profiles, beside "Joined …". Pick a day and X's Latest search opens on that
+  profile's posts (replies left out) up to the end of that day in your time zone, with older posts as
+  you scroll. It opens without reloading the page, and Back returns to the profile. X's profile feed
+  can't start at a date, so this uses X's search, which can skip some posts.
+
 ## 0.5.1 (2026-11-30)
 
 - Brings back the fallback 0.5.0 removed: when X Plus can't get X's own way of loading a profile's
