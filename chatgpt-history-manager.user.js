@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name ChatGPT History Manager
 // @namespace local.history.manager
-// @version 5.3.0
+// @version 5.4.0
 // @description Review and clean ChatGPT conversations; optionally request deletion of uploaded and generated artifacts.
 // @match https://chatgpt.com/*
 // @grant none
@@ -21,13 +21,13 @@ root.innerHTML=`<style>
 :host{font:14px system-ui;color:#ececec} *{box-sizing:border-box} button,input,select{font:inherit;color:inherit;background:#262626;border:1px solid #494949;border-radius:8px;padding:9px 12px} button{cursor:pointer} button:hover:not(:disabled){filter:brightness(1.2)} button:disabled{opacity:.4;cursor:default} #launch{position:fixed;bottom:22px;right:22px;z-index:2147483647;background:#202020;box-shadow:0 2px 12px #0005} #panel{position:fixed;inset:4vh max(3vw,calc((100vw - 1200px)/2));z-index:2147483647;background:#181818;border:1px solid #555;border-radius:20px;padding:22px;display:flex;flex-direction:column;gap:14px;box-shadow:0 0 0 100vmax #0008;overflow:auto} #panel[hidden]{display:none} .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap} label{display:flex;gap:7px;align-items:center} h2{margin:0;flex:1;font-size:23px} h3{margin:0 0 9px;font-size:14px} .section{background:#202020;border:1px solid #383838;border-radius:12px;padding:14px} #list{overflow:auto;flex:1;min-height:120px;border:1px solid #444;border-radius:10px} table{width:100%;border-collapse:collapse;text-align:left} td,th{padding:10px;border-bottom:1px solid #333;overflow-wrap:anywhere} th{position:sticky;top:0;background:#252525} #status{white-space:pre-wrap;color:#bbb} .danger{background:#842b32} .primary{background:#eee;color:#171717;border-color:#eee} a{color:inherit;text-decoration:none} a:hover{text-decoration:underline} small{color:#aaa} progress{width:100%;accent-color:#ddd} input[type=checkbox]{accent-color:#aaa} summary{cursor:pointer;color:#bbb} details .bar{margin-top:12px} #search{flex:1;min-width:150px} .spacer{flex:1} .step{color:#aaa;font-size:12px;text-transform:uppercase;letter-spacing:1px} @media(max-width:650px){#panel{inset:1vh 1vw;padding:12px} td,th{padding:5px;font-size:12px}}
 .view{display:flex;flex-direction:column;gap:12px;flex:1;min-height:0}.view[hidden]{display:none}.scroll{overflow:auto;flex:1;min-height:140px;border:1px solid #444;border-radius:10px}#panel{background:var(--hm-bg,#181818)}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #8bb9ff;outline-offset:2px}small{line-height:1.45} @media(prefers-color-scheme:light){:host{color:#202124} #panel{--hm-bg:#fff;box-shadow:0 0 0 100vmax #0006} .section,button,input,select,#launch{background:#f4f4f4;border-color:#c8c8c8} th{background:#eee} td,th{border-color:#ddd} #list,.scroll{border-color:#ddd} .primary{background:#242424;color:#fff;border-color:#242424}.danger{background:#9e2934;color:white} #status,small,summary,.step{color:#555}}
 </style>
-<a id="launch" href="#hm-cleanup-manager">Cleanup manager</a><section id="panel" hidden aria-label="ChatGPT History Manager"><div class="bar"><h2>Cleanup manager <small>v5.3.0</small></h2><a id="close" href="#" aria-label="Return to ChatGPT">Back to ChatGPT</a></div><small>Choose what to keep, review your selection, and clean up your history.</small>
+<a id="launch" href="#hm-cleanup-manager">Cleanup manager</a><section id="panel" hidden aria-label="ChatGPT History Manager"><div class="bar"><h2>Cleanup manager <small>v5.4.0</small></h2><a id="close" href="#" aria-label="Return to ChatGPT">Back to ChatGPT</a></div><small>Choose what to keep, review your selection, and clean up your history.</small>
 <div class="bar"><strong>Conversations</strong><span class="spacer"></span><button id="stop" disabled>Stop batch</button></div><div id="chats" class="view">
 <div class="section"><h3><span class="step">01 · </span>Load your conversations</h3><div class="bar"><button id="load" class="primary">Load history</button><label><input id="archived" type="checkbox">Include archived chats</label></div></div>
 <div class="section"><h3><span class="step">02 · </span>Choose what to clean up</h3><div class="bar"><select id="age" aria-label="Conversation age"><option value="0">Any age / custom dates</option><option value="1">Older than 1 month</option><option value="3">Older than 3 months</option><option value="6" selected>Older than 6 months</option><option value="12">Older than 12 months</option></select><select id="field" aria-label="Date basis"><option value="update_time">Last activity</option><option value="create_time">Created</option></select><input id="search" placeholder="Search conversation titles…" aria-label="Search titles"></div><details><summary>Advanced filters & protection</summary><div class="bar"><label>From <input id="from" type="date"></label><label>Through <input id="to" type="date"></label><input id="protect" placeholder="Protected words, comma-separated" aria-label="Protected words"><select id="sort" aria-label="Sort"><option value="old">Oldest first</option><option value="new">Newest first</option><option value="title">Title A–Z</option></select></div><small>Protected words exclude matching titles. Date filters combine with the age filter.</small></details></div>
 <div class="bar"><h3 style="margin:0"><span class="step">03 · </span>Review & select</h3><span class="spacer"></span><button id="all">Select all matches</button><button id="none">Clear</button></div><div id="status" role="status">Load history to begin.</div><progress id="progress" hidden></progress><div id="list"><table><thead><tr><th>Select</th><th>Conversation</th><th>Created</th><th>Last activity</th><th>Status</th></tr></thead><tbody id="body"></tbody></table></div>
-<div class="section"><h3>Deletion preferences</h3><label><input id="with-files" type="checkbox">Also delete files uploaded or created in these chats</label><small>Off: keep associated files. On: request deletion of uploaded and generated artifacts associated with the selected chats. Files may also be used elsewhere. Archiving never requests file deletion.</small></div>
-<div class="bar"><button id="json">Export JSON</button><button id="csv">Export CSV</button><span class="spacer"></span><button id="preview">Review selection</button><button id="archive">Archive selected</button><button id="delete" class="danger">Delete selected</button></div><small>Deletion is irreversible. Unofficial endpoints; project chats may be missing. Exports contain metadata only. Keep this tab open during a batch. Each deletion is processed separately.</small></div>
+<div class="section"><h3>Deletion preferences</h3><label><input id="with-files" type="checkbox">Also delete files uploaded or created in these chats</label><small>Off: keep associated files. On: request deletion of uploaded and generated artifacts associated with the selected chats. Files may also be used elsewhere. Archiving never requests file deletion.</small><div class="bar" style="margin-top:10px"><label for="concurrency">Parallel deletions <select id="concurrency"><option value="1">1 · Sequential</option><option value="2">2 at a time</option><option value="3" selected>3 at a time</option><option value="5">5 at a time</option></select></label><small>Stops scheduling new deletions on errors. Already-started requests may finish.</small></div></div>
+<div class="bar"><button id="json">Export JSON</button><button id="csv">Export CSV</button><span class="spacer"></span><button id="preview">Review selection</button><button id="archive">Archive selected</button><button id="delete" class="danger">Delete selected</button></div><small>Deletion is irreversible. Unofficial endpoints; project chats may be missing. Exports contain metadata only. Keep this tab open during a batch. Each conversation is verified individually.</small></div>
 </section>`;
 const $=id=>root.getElementById(id), status=s=>$('status').textContent=s;
 // The dedicated manager tab uses the full viewport, with filters to the left
@@ -86,7 +86,7 @@ function matches(r){const d=date(r[$('field').value]), n=+$('age').value, title=
 function render(){visible=rows.filter(matches);const f=$('field').value;visible.sort((a,b)=>$('sort').value==='title'?(a.title||'').localeCompare(b.title||''):($('sort').value==='new'?-1:1)*((+date(a[f])||0)-(+date(b[f])||0)));const ids=new Set(visible.map(r=>r.id));selected=new Set([...selected].filter(id=>ids.has(id)));const body=$('body');body.replaceChildren();const frag=document.createDocumentFragment();for(const r of visible){const tr=document.createElement('tr');const cell=()=>tr.appendChild(document.createElement('td'));const c=document.createElement('input');c.type='checkbox';c.checked=selected.has(r.id);c.disabled=busy;c.onchange=()=>{c.checked?selected.add(r.id):selected.delete(r.id);counts();};cell().append(c);const a=document.createElement('a');a.href='/c/'+encodeURIComponent(r.id);a.target='_blank';a.rel='noopener';a.textContent=r.title||'(Untitled)';cell().append(a);for(const v of [r.create_time,r.update_time])cell().textContent=date(v)?.toLocaleString()||'Unknown';cell().textContent=r.is_archived?'Archived':'Active';frag.append(tr);}body.append(frag);if(!visible.length){const tr=body.insertRow();const td=tr.insertCell();td.colSpan=5;td.style.textAlign='center';td.style.padding='32px';td.textContent=complete?'No conversations match these filters.':'Load your history to see conversations here.';}counts();}
 function counts(){$('delete').textContent=`Delete ${selected.size} ${$('with-files').checked?'chats + files':'chats only'}`;$('archive').textContent=`Archive ${selected.size} selected`;status(`${rows.length} loaded · ${visible.length} matches · ${selected.size} selected${complete?'':' · Scan incomplete'}`);for(const id of ['delete','archive','preview'])$(id).disabled=busy||!complete||!selected.size;}
 function lock(v){busy=v;for(const el of root.querySelectorAll('input,select,button'))if(el.id!=='stop')el.disabled=v;$('stop').disabled=!v;$('progress').hidden=!v;$('close').setAttribute('aria-disabled',String(v));if(!v)render();}
-$('close').onclick=e=>{e.preventDefault();closeManager();};$('stop').onclick=()=>{stop=true;status('Stopping after current action…');};
+$('close').onclick=e=>{e.preventDefault();closeManager();};$('stop').onclick=()=>{stop=true;status('Stopping after in-flight requests finish…');};
 for(const id of ['age','field','from','to','search','protect','sort'])$(id).oninput=render;
 $('all').onclick=()=>{selected=new Set(visible.map(r=>r.id));render();};$('none').onclick=()=>{selected.clear();render();};$('archived').onchange=()=>{complete=false;rows=[];selected.clear();render();};
 $('load').onclick=async()=>{stop=false;complete=false;rows=[];selected.clear();lock(true);let error='';try{const seen=new Map();for(const archived of ($('archived').checked?[false,true]:[false])){let offset=0;while(!stop){const p=new URLSearchParams({offset:String(offset),limit:'100',order:'updated',is_archived:String(archived)});const data=await (await api('/backend-api/conversations?'+p)).json();if(!Array.isArray(data.items))throw Error('Unexpected response format');const items=data.items;if(!items.length){if(Number.isFinite(data.total)&&offset<data.total)throw Error('Pagination ended early');break;}let added=0;for(const r of items){if(typeof r.id!=='string')throw Error('Missing conversation ID');if(!seen.has(r.id))added++;seen.set(r.id,{...r,is_archived:r.is_archived??archived});}rows=[...seen.values()];offset+=items.length;status(`Loading… ${rows.length} unique conversations`);if(Number.isFinite(data.total)&&offset>=data.total)break;if(!added)throw Error('Pagination repeated; scan incomplete');await sleep(250);}if(stop)break;}complete=!stop;}catch(e){error=e.message;}finally{lock(false);if(error||stop)status(`${error||'Scan stopped'} — ${rows.length} loaded. Reload before deleting.`);}};
@@ -130,20 +130,64 @@ $('hm-confirm-go').onclick=()=>{if(!pending||busy)return;const job=pending;close
 function mutate(action){
  if(busy||!complete)return;const t=targets().filter(r=>action!=='archive'||!r.is_archived);if(!t.length)return;
  const withFiles=$('with-files').checked;
+ const concurrency=action==='delete'?Math.min(5,Math.max(1,Number($('concurrency').value)||1)):1;
  const warning=action==='delete'?(withFiles?'Deletion is irreversible. This requests deletion of both uploaded and generated files for the selected conversations. Individual file removal cannot be independently verified.':'Deletion is irreversible. Associated files are not explicitly targeted.'):'Archived chats can be restored in Settings.';
- pending={action,t,withFiles};$('hm-confirm-title').textContent=(action==='delete'?'Delete ':'Archive ')+t.length+' conversations?';$('hm-confirm-warning').textContent=warning;$('hm-confirm-list').textContent=t.slice(0,8).map(r=>r.title||'(Untitled)').join('\n')+(t.length>8?'\n…':'');$('hm-confirm-go').textContent=(action==='delete'?'Delete ':'Archive ')+t.length+(action==='delete'&&withFiles?' chats + files':' chats');confirmBox.hidden=false;$('hm-confirm-cancel').focus();
+ pending={action,t,withFiles,concurrency};$('hm-confirm-title').textContent=(action==='delete'?'Delete ':'Archive ')+t.length+' conversations?';$('hm-confirm-warning').textContent=warning+(action==='delete'?' Up to '+concurrency+' conversations at a time. Already-started requests may finish after Stop.':'');$('hm-confirm-list').textContent=t.slice(0,8).map(r=>r.title||'(Untitled)').join('\n')+(t.length>8?'\n…':'');$('hm-confirm-go').textContent=(action==='delete'?'Delete ':'Archive ')+t.length+(action==='delete'&&withFiles?' chats + files':' chats');confirmBox.hidden=false;$('hm-confirm-cancel').focus();
 }
-async function execute({action,t,withFiles}){
+// Process small parallel groups. Wait for every in-flight operation to settle,
+// including verification, before scheduling another group.
+async function runBatches(items,concurrency,shouldStop,runOne,onError,pause){
+ const width=Math.min(5,Math.max(1,Math.floor(Number(concurrency)||1)));
+ for(let offset=0;offset<items.length&&!shouldStop();offset+=width){
+  const group=items.slice(offset,offset+width);
+  const outcomes=await Promise.allSettled(group.map(item=>Promise.resolve().then(()=>runOne(item))));
+  let failed=false;
+  outcomes.forEach((outcome,index)=>{if(outcome.status==='rejected'){failed=true;onError(group[index],outcome.reason);}});
+  if(failed||shouldStop())break;
+  if(offset+width<items.length)await pause();
+ }
+}
+async function execute({action,t,withFiles,concurrency=1}){
+ if(busy)return;
  stop=false;
- lock(true);let done=0,failed='',fileRequested=0;const progress=$('progress');progress.max=t.length;progress.value=0;
- try{for(const r of t){if(stop)break;const stage=msg=>status(`${action}: ${done}/${t.length} verified\nCurrent: ${r.title||r.id}\n${msg}`);stage(action==='delete'?(withFiles?'Sending chat + files deletion request…':'Sending chat deletion request…'):'Archiving…');try{
- if(action==='delete'){
- await requestDeletion(r.id,withFiles);
- if(withFiles)fileRequested++;
- stage('Checking that ChatGPT removed the conversation…');await verifyRemoved(r.id);rows=rows.filter(x=>x.id!==r.id);
- }else{const a=await(await api('/backend-api/conversation/'+encodeURIComponent(r.id),{method:'PATCH',body:JSON.stringify({is_archived:true})})).json();if(a.success!==true)throw Error('Archive response not confirmed');r.is_archived=true;}
- selected.delete(r.id);done++;progress.value=done;await sleep(1800);
- }catch(e){failed=`${r.title||r.id}: ${e.message}`;console.error('[History Manager]',e);break;}}}finally{if(failed)complete=false;lock(false);status(`${done}/${t.length} ${action==='delete'?'chat removals verified':'archives acknowledged'} · ${t.length-done} not verified${stop?' · Stopped':''}${action==='delete'&&withFiles?'\n'+fileRequested+' chats: file-inclusive request accepted; individual file removal not independently verified.':''}${failed?'\nStopped on: '+failed:''}\nReload history to check results.`);}}
+ const width=action==='delete'?Math.min(5,Math.max(1,Math.floor(Number(concurrency)||1))):1;
+ lock(true);
+ let done=0,fileRequested=0;const failures=[],active=new Map();
+ const progress=$('progress');progress.max=t.length;progress.value=0;
+ function refresh(){
+  const lines=[...active.values()].map(({title,stage})=>title+': '+stage);
+  status([action+': '+done+'/'+t.length+' verified · '+active.size+' in progress · '+width+' parallel',
+   ...(stop?['Stopping: waiting for in-flight requests…']:[]),...lines].join('\n'));
+ }
+ async function runOne(r){
+  const update=stage=>{active.set(r.id,{title:r.title||r.id,stage});refresh();};
+  update(action==='delete'?(withFiles?'Deleting chat + files…':'Deleting chat…'):'Archiving…');
+  try{
+   if(action==='delete'){
+    await requestDeletion(r.id,withFiles);
+    if(withFiles)fileRequested++;
+    update('Verifying chat removal…');
+    await verifyRemoved(r.id);
+    rows=rows.filter(x=>x.id!==r.id);
+   }else{
+    const a=await(await api('/backend-api/conversation/'+encodeURIComponent(r.id),{method:'PATCH',body:JSON.stringify({is_archived:true})})).json();
+    if(a.success!==true)throw Error('Archive response not confirmed');
+    r.is_archived=true;
+   }
+   selected.delete(r.id);done++;progress.value=done;
+  }catch(e){stop=true;throw e;}
+  finally{active.delete(r.id);refresh();}
+ }
+ try{
+  await runBatches(t,width,()=>stop,runOne,(r,e)=>{failures.push((r.title||r.id)+': '+(e?.message||String(e)));console.error('[History Manager]',e);},()=>sleep(1800));
+ }finally{
+  if(failures.length)complete=false;
+  lock(false);
+  status(done+'/'+t.length+' '+(action==='delete'?'chat removals verified':'archives acknowledged')+' · '+(t.length-done)+' not verified'+(stop?' · Stopped':'')+
+   (action==='delete'&&withFiles?'\n'+fileRequested+' chats: file-inclusive request accepted; individual file removal not independently verified.':'')+
+   (failures.length?'\nErrors (no new batches started):\n'+failures.join('\n'):'')+'\nReload history to check results.');
+ }
+}
 $('archive').onclick=()=>mutate('archive');$('delete').onclick=()=>mutate('delete');
 render();
 })();
